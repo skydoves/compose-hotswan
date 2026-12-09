@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- **`when` type checks compiled with Kotlin 2.4+ and JDK 21 no longer crash in the interpreter.**
+  With `jvmTarget` 21, Kotlin 2.4 compiles `when` type checks to `INVOKEDYNAMIC` calls against
+  `java.lang.runtime.SwitchBootstraps.typeSwitch`, which `StackInterpreter.invokeDynamic` rejected
+  as an unsupported bootstrap method. `StackInterpreter` now evaluates `SwitchBootstraps.typeSwitch`
+  for ART and interpreted types, array types, `String`/`Int` constant labels, `null`, and
+  `restartIndex` restarts.
 - **A product flavor with "test" in its name builds again.** With a flavor such as `latest`,
   `assembleLatestDebug` failed with "Task with name 'extractLatestDebugInterpClasses' not found":
   HotSwan took `latestDebug` for a test compilation and left it out, while still wiring the variant.

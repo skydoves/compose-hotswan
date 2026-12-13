@@ -28,6 +28,7 @@ import org.jetbrains.kotlin.ir.declarations.IrDeclarationParent
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithName
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.expressions.IrAnnotation
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
@@ -382,7 +383,7 @@ public class OpStreamManifestExtension(
 
     /** A declaration the fast path never carries (property, typealias, field): fingerprinted by its source span. */
     fun emitOpaque(decl: IrDeclaration, filePath: String?) {
-      val key = (decl as? IrDeclarationWithName)?.fqNameWhenAvailable?.asString() ?: return
+      val key = opaqueRowKeyOf(decl) ?: return
       reloadableDecls += ReloadableDecl(
         // Recorded by the compile that saw this declaration; see ReloadableDecl.source.
         source = filePath,
@@ -736,6 +737,18 @@ internal fun isAddressableSubjectClass(cls: IrClass): Boolean {
   }
   return true
 }
+
+/**
+ * The key of the row `ManifestWalk.emitOpaque` writes for a top-level declaration that is neither a function nor a class.
+ * A property is keyed with its receivers ([OpStreamProducer.stableKey]); anything else by its fq-name. `FilePrivateCallers`
+ * names rows through this too, so a caller list and the row it names cannot drift apart.
+ */
+internal fun opaqueRowKeyOf(decl: IrDeclaration): String? =
+  if (decl is IrProperty) {
+    OpStreamProducer.stableKey(decl)
+  } else {
+    (decl as? IrDeclarationWithName)?.fqNameWhenAvailable?.asString()
+  }
 
 /** [isAddressableSubjectClass]'s cycle guard; matches `ReloadableAdapterInjector.MAX_RECEIVER_PARENT_HOPS`. */
 private const val MAX_SUBJECT_CLASS_PARENT_HOPS: Int = 64

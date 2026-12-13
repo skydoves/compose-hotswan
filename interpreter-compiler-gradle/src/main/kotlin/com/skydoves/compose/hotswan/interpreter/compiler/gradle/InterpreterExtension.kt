@@ -165,13 +165,15 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
    * Applies HotSwan's instrumentation only to debug build variants. Default: `true`.
    *
    * When `true`, the plugin:
-   *  - rewrites method bodies and emits `_INTERP` siblings only for the `debug` build type (`isApplicable` returns
-   *    `false` for `release` and for a custom build type such as `staging`, which has no runtime of its own);
+   *  - rewrites method bodies and emits `_INTERP` siblings only for debug build types: in an application module every
+   *    debuggable build type but `release` (`debug`, a `staging` or `debugProd` with `isDebuggable = true`), in a
+   *    library module `debug` (`isApplicable` returns `false` for the rest);
    *  - registers the per-variant `transform<V>HotswanClasses` / `package<V>InterpAssets` tasks only for the same
    *    variants;
-   *  - adds `:interpreter-runtime` via `debugImplementation` (an Android KMP library, which has one main Android
-   *    compilation for every variant, via `androidMainImplementation` in a build that asked for debug work only), so
-   *    the runtime and its `HotSwanV2Initializer` `androidx.startup` provider never link into release.
+   *  - adds `:interpreter-runtime` via each of those build types' own `<buildType>Implementation` (an Android KMP
+   *    library, which has one main Android compilation for every variant, via `androidMainImplementation` in a build
+   *    that asked for debug work only), so the runtime and its `HotSwanV2Initializer` `androidx.startup` provider never
+   *    link into release.
    *
    * A `release` build therefore carries no HotSwan code: no instrumented bytecode, no `Interpreter.dispatch(...)` call
    * sites, no `assets/hotswan-v2/`, and no startup initializer. This matters because the initializer's

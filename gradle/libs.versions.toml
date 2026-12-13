@@ -39,7 +39,10 @@ binaryCompatibilityValidator = "0.18.1"
 # unrelated code across the repo. Dev tool only; does not affect published artifacts.
 spotless = "6.21.0"
 shadow = "9.4.1"
-asm = "9.7.1"
+# ASM reads class files only up to the newest Java version it knows (9.11.1: Java 28). The runtime parses the
+# app's own classes on the device, so an app compiled for a newer Java target fails at launch until this moves
+# (#79: Java 25 on 9.7.1). `Java25ClassFileTest` in the runtime pins the ceiling.
+asm = "9.11.1"
 # Compose and AndroidX. :interpreter-runtime takes Compose compileOnly and the consumer's
 # app supplies it at runtime, so keep these close to what apps ship: the runtime's
 # reflective targets must match the loaded classes.

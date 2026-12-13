@@ -22,6 +22,9 @@ import java.security.MessageDigest
  * One `reloadableDecls[]` entry: a top-level declaration's [key], content fingerprint [fp], and whether it is [covered]
  * (a converted composable in `composables[]`). For a covered declaration, a missing [sigFp] means the signature half is
  * unknown, which the gate must treat as "cannot prove the socket can carry this edit".
+ *
+ * [key] is a function's `<fqName>(<tokens>)`, a class's fq-name, or a property's fq-name followed by its receiver tokens
+ * (`demo.x`, `demo.x^ext:demo.A`; see [OpStreamProducer.stableKey]).
  */
 internal data class ReloadableDecl(
   val key: String,
@@ -76,7 +79,7 @@ internal data class ManifestStamp(
  *
  * ```json
  * {
- *   "schemaVersion": 4,
+ *   "schemaVersion": 5,
  *   "count": <N>,
  *   "build": {"token": "<sha256>", "module": "<name>", "status": "ok", "sources": [{"path": "...", "fp": "<sha256>"}]},
  *   "composables": [
@@ -96,7 +99,12 @@ internal data class ManifestStamp(
  */
 internal object OpStreamManifestWriter {
 
-  const val SCHEMA_VERSION: Int = 4
+  /**
+   * Raised whenever a key a reader compares across builds changes meaning, not only when a field is added. 5: a
+   * property's key carries its receiver tokens (issue #82), so a v4 manifest names an extension property by its bare
+   * fq-name and cannot be diffed key by key against a v5 one.
+   */
+  const val SCHEMA_VERSION: Int = 5
 
   /** The path relative to the module's `build/` dir. */
   const val RELATIVE_PATH: String = "generated/hotswan-v2/op-stream-manifest.json"

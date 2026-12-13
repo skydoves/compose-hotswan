@@ -55,3 +55,49 @@ internal object AppIdDetection {
     "The application ID is unknown: build the app once (HotSwan reads it from build/outputs/apk/<variant>/" +
       "output-metadata.json), or set Settings > Tools > Compose HotSwan > Application ID."
 }
+
+private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
+
+/**
+ * The launcher activity of a module's `AndroidManifest.xml`: the first `<activity>` or `<activity-alias>` under
+ * `<application>` with one intent filter that has both the MAIN action and the LAUNCHER category, or `null` when there
+ * is none or the text is not XML. A name starting with `.` is prefixed with [packageName] when it is known.
+ *
+ * Parsed as XML, not matched with a regex: the regex this replaces took the first `android:name` in the file that had
+ * MAIN and LAUNCHER anywhere below it, which is a `<uses-permission>` or `<uses-feature>` in most manifests
+ * (#69 saved `android.hardware.camera`). A DOCTYPE is refused; a manifest never has one.
+ */
+internal fun launcherActivityIn(manifestXml: String, packageName: String): String? {
+  val document = try {
+    javax.xml.parsers.DocumentBuilderFactory.newInstance().apply {
+      isNamespaceAware = true
+      setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+      isExpandEntityReferences = false
+    }.newDocumentBuilder().apply {
+      // The default handler prints every parse error to stderr before throwing it.
+      setErrorHandler(object : org.xml.sax.ErrorHandler {
+        override fun warning(e: org.xml.sax.SAXParseException) = Unit
+        override fun error(e: org.xml.sax.SAXParseException) = throw e
+        override fun fatalError(e: org.xml.sax.SAXParseException) = throw e
+      })
+    }.parse(org.xml.sax.InputSource(java.io.StringReader(manifestXml)))
+  } catch (failure: Exception) {
+    HotSwanPluginLog.warn("the launcher activity could not be read: AndroidManifest.xml did not parse", failure)
+    return null
+  }
+  fun org.w3c.dom.Element.children(vararg names: String): List<org.w3c.dom.Element> {
+    val nodes = childNodes
+    return (0 until nodes.length).mapNotNull { nodes.item(it) as? org.w3c.dom.Element }.filter { it.localName in names }
+  }
+  fun org.w3c.dom.Element.androidName(): String = getAttributeNS(ANDROID_NS, "name")
+  val application = document.documentElement?.children("application")?.firstOrNull() ?: return null
+  val launcher = application.children("activity", "activity-alias")
+    .firstOrNull { component ->
+      component.children("intent-filter").any { filter ->
+        filter.children("action").any { it.androidName() == "android.intent.action.MAIN" } &&
+          filter.children("category").any { it.androidName() == "android.intent.category.LAUNCHER" }
+      }
+    } ?: return null
+  val name = launcher.androidName().takeIf { it.isNotEmpty() } ?: return null
+  return if (name.startsWith(".") && packageName.isNotEmpty()) packageName + name else name
+}

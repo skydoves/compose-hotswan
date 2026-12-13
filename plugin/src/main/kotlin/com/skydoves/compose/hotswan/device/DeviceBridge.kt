@@ -18,6 +18,7 @@ package com.skydoves.compose.hotswan.device
 import com.intellij.openapi.project.Project
 import com.skydoves.compose.hotswan.IOS_SERIAL_PREFIX
 import com.skydoves.compose.hotswan.LogEntry
+import com.skydoves.compose.hotswan.launcherActivityIn
 import java.io.File
 import java.util.Properties
 import java.util.concurrent.TimeUnit
@@ -185,13 +186,7 @@ class DeviceBridge(
 
     val manifest = File(basePath, "app/src/main/AndroidManifest.xml")
     if (manifest.exists()) {
-      val content = manifest.readText()
-      Regex("""android:name="([^"]+)"[^>]*>[\s\S]*?MAIN[\s\S]*?LAUNCHER""").find(content)?.let {
-        activityName = it.groupValues[1]
-        if (activityName.startsWith(".") && packageName.isNotEmpty()) {
-          activityName = packageName + activityName
-        }
-      }
+      activityName = launcherActivityIn(manifest.readText(), packageName).orEmpty()
     }
 
     return if (packageName.isNotEmpty()) packageName to activityName else null

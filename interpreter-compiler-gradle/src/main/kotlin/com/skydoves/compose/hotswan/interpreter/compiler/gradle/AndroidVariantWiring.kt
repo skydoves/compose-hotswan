@@ -110,12 +110,13 @@ internal object AndroidVariantWiring {
       // Debug gate (default on). HotSwan is dev-only: a `release` variant must not get `transform<V>HotswanClasses`
       // (the instrumented-class swap) or `package<V>InterpAssets` (the `assets/hotswan-v2/` baseline the startup
       // initializer loads), keeping the release APK clean, in addition to `isApplicable` (no `_INTERP` siblings for
-      // release) and the `debugImplementation` runtime scope. With `debugOnly = false` every variant is wired.
+      // release) and the runtime, added to the same build types' own configurations ([devBuildTypeRuntimeConfigurations]).
+      // With `debugOnly = false` every variant is wired.
       //
       // The gate is `shouldWireVariant`, the predicate `isApplicable` uses ([compilationBuildTypeVerdict]), so a variant
       // is wired exactly where its compilation is instrumented: a wired variant whose compilation was not fails the build
-      // on a missing `rewrite<V>SuspendLambdaShims`, as a debuggable `staging` did. In an application module the minSdk
-      // floor is wider on purpose ([floorMinSdkForInstrumentedVariants]), so it is not this gate.
+      // on a missing `rewrite<V>SuspendLambdaShims`, as a debuggable `staging` did. The minSdk floor answers whether a
+      // variant may carry the runtime ([floorMinSdkForInstrumentedVariants]), so it is not this gate.
       if (extension.debugOnly.get() && (profileable || !project.shouldWireVariant(variant.buildType, commonExtension))) {
         return@onVariants
       }
@@ -300,12 +301,12 @@ internal object AndroidVariantWiring {
    *
    * Applied in [AndroidComponentsExtension.beforeVariants] (the only variant callback with a mutable `minSdk`,
    * [com.android.build.api.variant.VariantBuilder.setMinSdk]; `onVariants` is too late). In an application module
-   * only to debuggable build types (`debug` by default plus any custom debuggable type), wider than the variants HotSwan
-   * instruments ([InterpreterCompilerGradlePlugin.shouldWireVariant]) on purpose: it is every variant that may carry the
-   * runtime, and a debuggable `staging` does when it takes a library's `debug` variant through `matchingFallbacks`, as
-   * does every variant with `debugOnly = false`. In a library module only to `debug`, the one variant its own runtime
-   * (`debugImplementation`) lands in: the app dexes a library at the app's `minSdk`, and a floored library variant
-   * raises the `minSdk` every consuming app variant must meet. Either way:
+   * only to debuggable build types (`debug` by default plus any custom debuggable type): every variant that may carry
+   * the runtime. HotSwan instruments each of them but `release` ([InterpreterCompilerGradlePlugin.shouldWireVariant])
+   * and adds the runtime to its own configuration, and with `debugOnly = false` every variant carries it. In a library
+   * module only to `debug`, the one variant its own runtime (`debugImplementation`) lands in: the app dexes a library at
+   * the app's `minSdk`, and a floored library variant raises the `minSdk` every consuming app variant must meet. Either
+   * way:
    *   1. HotSwan is dev-only; the runtime and its `MethodHandle` bridge are only exercised on a debuggable build.
    *   2. A `release` build is what a consumer ships, and silently raising its `minSdk` would change the app's device
    *      eligibility. A release build that still carries the runtime and targets `minSdk < 26` gets AGP's normal D8
@@ -343,16 +344,45 @@ internal object AndroidVariantWiring {
 
   /**
    * [InterpreterCompilerGradlePlugin.compilationBuildTypeVerdict] for the Android compilation [compilationName] of
-   * [project] (case kept), from the module's `android { }` build types and [debuggableFlag], the flag the variant
-   * wiring gate ([shouldWireVariant]) reads. `null` without that DSL. Asked by `isApplicable`, so a compilation is
-   * instrumented exactly where its variant is wired.
+   * [project] (case kept), from the module's `android { }` build types and [debuggableFlag] / [minifiedFlag], the flags
+   * the variant wiring gate ([shouldWireVariant]) reads. `null` without that DSL. Asked by `isApplicable`, so a
+   * compilation is instrumented exactly where its variant is wired.
    */
   fun compilationBuildTypeVerdict(project: Project, compilationName: String): Boolean? {
     val commonExtension =
       project.extensions.findByType(com.android.build.api.dsl.CommonExtension::class.java) ?: return null
-    return InterpreterCompilerGradlePlugin.compilationBuildTypeVerdict(compilationName, commonExtension.buildTypes.names) {
-      debuggableFlag(commonExtension, it)
-    }
+    return InterpreterCompilerGradlePlugin.compilationBuildTypeVerdict(
+      compilationName,
+      commonExtension.buildTypes.names,
+      { debuggableFlag(commonExtension, it) },
+      { minifiedFlag(commonExtension, it) },
+    )
+  }
+
+  /**
+   * [InterpreterCompilerGradlePlugin.devBuildTypeRuntimeConfigurations] for [project]: its `android { }` build types
+   * and [debuggableFlag] / [minifiedFlag], read as [compilationBuildTypeVerdict] reads them, so the runtime goes exactly
+   * where a compilation is instrumented. Without that DSL only `debug` is known.
+   */
+  fun devBuildTypeRuntimeConfigurations(project: Project): Map<String, String?> {
+    val commonExtension =
+      project.extensions.findByType(com.android.build.api.dsl.CommonExtension::class.java)
+    return InterpreterCompilerGradlePlugin.devBuildTypeRuntimeConfigurations(
+      commonExtension?.buildTypes?.names ?: setOf("debug"),
+      { debuggableFlag(commonExtension, it) },
+      { minifiedFlag(commonExtension, it) },
+    ) { project.configurations.findByName(it) != null }
+  }
+
+  /** [InterpreterCompilerGradlePlugin.minifiedDebuggableBuildTypes] for [project], read like the other sites. */
+  fun minifiedDebuggableBuildTypes(project: Project): List<String> {
+    val commonExtension =
+      project.extensions.findByType(com.android.build.api.dsl.CommonExtension::class.java) ?: return emptyList()
+    return InterpreterCompilerGradlePlugin.minifiedDebuggableBuildTypes(
+      commonExtension.buildTypes.names,
+      { debuggableFlag(commonExtension, it) },
+      { minifiedFlag(commonExtension, it) },
+    )
   }
 
   /**
@@ -365,15 +395,27 @@ internal object AndroidVariantWiring {
   private fun debuggableFlag(
     commonExtension: com.android.build.api.dsl.CommonExtension?,
     buildTypeName: String?,
-  ): Boolean? {
+  ): Boolean? = applicationBuildType(commonExtension, buildTypeName)?.isDebuggable
+
+  /** The `isMinifyEnabled` flag of [buildTypeName], read only in an application module, as [debuggableFlag] is. */
+  private fun minifiedFlag(
+    commonExtension: com.android.build.api.dsl.CommonExtension?,
+    buildTypeName: String?,
+  ): Boolean? = applicationBuildType(commonExtension, buildTypeName)?.isMinifyEnabled
+
+  private fun applicationBuildType(
+    commonExtension: com.android.build.api.dsl.CommonExtension?,
+    buildTypeName: String?,
+  ): com.android.build.api.dsl.ApplicationBuildType? {
     if (commonExtension !is com.android.build.api.dsl.ApplicationExtension) return null
     val resolved = buildTypeName?.let { commonExtension.buildTypes.findByName(it) }
-    return (resolved as? com.android.build.api.dsl.ApplicationBuildType)?.isDebuggable
+    return resolved as? com.android.build.api.dsl.ApplicationBuildType
   }
 
   /**
-   * The variant wiring gate under `debugOnly`: [InterpreterCompilerGradlePlugin.shouldWireVariant] with the flag
-   * [debuggableFlag] reads, and for an AGP-KMP library variant (no build type) the build's one decision for it.
+   * The variant wiring gate under `debugOnly`: [InterpreterCompilerGradlePlugin.shouldWireVariant] with the flags
+   * [debuggableFlag] and [minifiedFlag] read, and for an AGP-KMP library variant (no build type) the build's one
+   * decision for it.
    */
   private fun Project.shouldWireVariant(
     buildTypeName: String?,
@@ -381,6 +423,7 @@ internal object AndroidVariantWiring {
   ): Boolean = InterpreterCompilerGradlePlugin.shouldWireVariant(
     buildTypeName,
     debuggableFlag(commonExtension, buildTypeName),
+    minifiedFlag(commonExtension, buildTypeName),
     InterpreterCompilerGradlePlugin.instrumentsBuildTypeAgnosticLibraries(this),
   )
 

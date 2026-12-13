@@ -36,7 +36,7 @@ class OpStreamManifestSchemaTest {
     // `OpStreamManifestWriter.SCHEMA_VERSION` is `internal` to `:interpreter-compiler-pre`, a module this
     // one does not depend on, so the value is duplicated by hand. Pinned here so a bump on the writer
     // side that forgets this one is a test failure and not a build that refuses its own manifests.
-    assertEquals(4, OpStreamManifestSchema.SCHEMA_VERSION)
+    assertEquals(5, OpStreamManifestSchema.SCHEMA_VERSION)
   }
 
   // ─── The refusal ──────────────────────────────────────────────────────────────────────────────

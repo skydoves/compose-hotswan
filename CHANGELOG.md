@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- **iOS instant and delta reloads work in a multi-module app that uses Koin Annotations.** Every
+  reload was refused with "declared in more than one module: [org.koin.ksp.generated.module]".
+  Koin's KSP declares `val <X>Module.module` in the package `org.koin.ksp.generated` in each module
+  that has a `@Module` class, and the reload data keyed a top-level property by its name alone, so
+  these extension properties looked like one declaration in two modules. A property's key now
+  includes its receiver types, as Kotlin tells such properties apart; the key of a property without
+  a receiver is unchanged.
 - **An app whose Application constructor or `attachBaseContext` calls app code starts again.** The
   app crashed at launch with "Interpreter.dispatch called before the runtime was initialized": the
   call reached an instrumented class before Android publishes the Application, so HotSwan could not
@@ -34,11 +41,27 @@
 - **A custom build type other than `debug` builds again.** With a build type such as `staging` or
   `qa` (`create("staging") { initWith(getByName("debug")) }`), `assembleStaging` failed with "Task
   with name 'rewriteStagingSuspendLambdaShims' not found", and a library that declares such a build
-  type failed the same way on `transform<BuildType>HotswanClasses`. Those build types now build
-  without HotSwan, which stays on `debug`. A variant that takes a library's `debug` variant through
-  `matchingFallbacks` still carries that library's HotSwan code, so it keeps the `minSdk` 26 floor.
-  In a library module only `debug` gets that floor, so a library's own `tv` no longer raises the
-  `minSdk` of the app variant that uses it.
+  type failed the same way on `transform<BuildType>HotswanClasses`. HotSwan now instruments a
+  variant exactly where it wires it: in an app module `debug` and the debuggable build types the
+  next entry describes, in a library module `debug` only. A library's other build types build
+  without HotSwan, and only its `debug` gets the `minSdk` 26 floor, so a library's own `tv` no
+  longer raises the `minSdk` of the app variant that uses it.
+- **Every debuggable build type of an app gets hot reload.** With a build type made debuggable on
+  its own, such as `create("debugProd") { isDebuggable = true; matchingFallbacks += "debug" }`,
+  HotSwan instrumented `debugProd` but added its runtime only to `debugImplementation`, so
+  `compileDebugProdKotlin` failed with "Interpreter.dispatch not found". A debuggable build type
+  without `debug` in its name, such as `billing`, failed earlier, with "Task with name
+  'extractBillingInterpClasses' not found". HotSwan now instruments every debuggable build type of an
+  app module, and adds its runtime to that build type's own configuration
+  (`debugProdImplementation`), never to `implementation`, so the release build still carries none.
+  `release` is left out even when made debuggable, and so is a debuggable build type with
+  `isMinifyEnabled = true`, such as a `qa` copied from `release`: R8 removes the Compose classes the
+  HotSwan runtime looks up, and the app crashed at launch. The build names such a build type and the
+  remedy. A library module keeps `debug`, which the app's `debugProd` takes through
+  `matchingFallbacks`; a library that declares its own `debugProd` builds it without HotSwan, so its
+  code does not hot-reload there. An Android KMP library is instrumented only in a build whose tasks
+  name the `Debug` build type: it is for `assembleDebugProd`, but for `assembleBilling` it compiles
+  without HotSwan and the build says so.
 - **A Kotlin Multiplatform module that uses SKIE configures again.** When HotSwan reached a module
   that applies SKIE (`co.touchlab.skie`) and declares an iOS framework, configuration failed with
   "Failed to query the value of property 'freeCompilerArgs'" caused by a
@@ -70,6 +93,51 @@
   still take half of its heap limit, HotSwan logs a warning that names the remedy
   (`android:largeHeap="true"`) before memory runs out. `adb shell setprop debug.hotswan.lazyBaseline
   false`, then a restart, parses every class at launch as before.
+- **An app compiled for Java 25 starts again.** With the app's classes compiled for Java 25
+  (`jvmToolchain(25)`, or `targetCompatibility` 25), the app crashed at launch with
+  "java.lang.IllegalArgumentException: Unsupported class file major version 69", reported as "Unable
+  to create application" when the app's own startup code ran first. HotSwan reads the app's classes
+  with ASM on the device, and the ASM it shipped (9.7.1) reads class files only up to Java 24.
+  HotSwan now ships ASM 9.11.1, which reads them up to Java 28, so such an app starts and its edits
+  hot-reload.
+- **Host tests of a Compose Multiplatform library compile again.** With HotSwan applied to the app
+  module, `compileAndroidHostTest` failed in every library on `com.android.kotlin.multiplatform.library`
+  with `withHostTest {}`, with "Unresolved reference" on the classes of its `commonMain` dependencies or
+  "The Compose Compiler requires the Compose Runtime to be on the class path": the host-test compile
+  classpath had lost every `commonMain` dependency. AGP copies the main compilation's dependencies into
+  that classpath when the build first reads it, and HotSwan, checking whether the module declares
+  HotSwan's runtime itself, read it before the Kotlin plugin had added `commonMain` to the main
+  compilation, so the copy stayed empty. HotSwan no longer makes AGP take that copy early.
+- **A missing class in a call that runs on ART is no longer turned into `null`.** When interpreted
+  code called a method that runs as compiled, such as the getter of
+  `private val Context.dataStore by preferencesDataStore(...)`, and that call failed with
+  `ClassNotFoundException` or `NoClassDefFoundError`, HotSwan returned `null` instead and logged
+  "registered DEX-absent owner" without the exception. The app then crashed one step later with a
+  `NullPointerException` in its own code (`.getData()` on that `null`), with no sign of which class was
+  missing. HotSwan took every class it knows for one that is not in the APK, and since every class of
+  the interpreter baseline is known, that was any class of the app. It now asks ART whether the
+  method's class exists: when it does, the exception reaches the caller with its message, as it would
+  without HotSwan. Only a class that is not in the APK, one a hot reload added, still gets the default
+  value, and that log line now includes the exception.
+
+### In the IDE
+
+- **Hot reload no longer runs on a module that does not have HotSwan.** When the app module applied
+  the Android plugin through a convention plugin the IDE could not read, the IDE did not recognise it
+  as the app and sent every reload to another application module, such as a test helper that applies
+  `com.android.application` directly and has no HotSwan. Each reload failed with "task
+  'hotReloadDebug' not found in project ':core_test'". The IDE now picks an application module that
+  applies HotSwan (by plugin id, alias or a convention plugin) over one that does not, and when the
+  build scripts do not show which module that is, it asks Gradle. If the chosen module still has no
+  reload task, the error names the setting that chooses it, Settings > Tools > Compose HotSwan >
+  Gradle module path, and the module that applies HotSwan. App Module Path does not choose that
+  module, and the settings page now says so. An `:app` module that applies HotSwan is no longer
+  reported as "':app' module not found".
+- **The IDE detects the right launcher activity.** It took the first `android:name` in
+  `AndroidManifest.xml` with MAIN and LAUNCHER anywhere below it, which in most manifests is a
+  `<uses-permission>` or `<uses-feature>`, so the project settings recorded
+  `android.hardware.camera` as the main activity. The manifest is now read as XML, and the activity
+  is the `<activity>` or `<activity-alias>` whose intent filter has both MAIN and LAUNCHER.
 
 ## 2.4.1
 

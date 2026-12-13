@@ -41,7 +41,10 @@ class HotSwanSettings : PersistentStateComponent<HotSwanSettings> {
   // `PersistedSettingsHaveReadersTest` checks that every persisted setting has a production reader and that every
   // control in `HotSwanConfigurable.kt` is backed by one.
 
-  /** Gradle module path, e.g. ":app" */
+  /**
+   * "App Module Path": the Android application module (e.g. ":app") HotSwan reads the application ID and launcher
+   * activity from. It does not choose the module reloads run on; that is [v2GradleModulePath] ("Gradle module path").
+   */
   var appModulePath: String = ":app"
 
   /** Application ID (from build.gradle) for adb commands. Auto-detected if empty. */
@@ -174,8 +177,9 @@ class HotSwanSettings : PersistentStateComponent<HotSwanSettings> {
 
   // HotSwan interpreter hot reload
   /**
-   * Gradle module path the `hotReload<Variant>` task runs on, e.g. ":feature:home". Empty means auto-detect
-   * from the active editor file; set it when the auto-detected module path is wrong.
+   * "Gradle module path": the module every Android reload runs `hotReload<Variant>` on, the application module that
+   * applies HotSwan (e.g. ":app"). Empty means auto-detect from the build scripts and the edited file; set it when the
+   * auto-detected module is wrong.
    *
    * The `v2` prefix is kept for persistence compatibility (`XmlSerializerUtil` keys settings by field name in
    * `workspace.xml`).

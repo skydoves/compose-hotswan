@@ -2009,8 +2009,9 @@ class HotReloadService(private val project: Project) {
   private fun routeChangedFiles(changedFiles: List<String>, preferOwningModule: Boolean, log: (String) -> Unit): Set<String> {
     val scanned = changedFiles.associateWith { hotReloadModuleGradlePathForFile(it, preferOwningModule) }
     val baseDir = project.basePath?.let { File(it).absoluteFile } ?: return scanned.values.filterNotNull().toSet()
-    val scanFoundNoApp = !preferOwningModule && appModuleGradlePath(baseDir, modulePaths(baseDir)) == null
-    if (scanned.values.none { it == null } && !scanFoundNoApp) return scanned.values.filterNotNull().toSet()
+    if (!scanRouteNeedsGradle(scanned.values, preferOwningModule) { appModuleGradlePath(baseDir, modulePaths(baseDir)) }) {
+      return scanned.values.filterNotNull().toSet()
+    }
     val discovered = discoveredModules(baseDir, log) ?: return scanned.values.filterNotNull().toSet()
     return scanned.mapNotNull { (file, path) -> GradleDiscovery.route(discovered, file, preferOwningModule) ?: path }.toSet()
   }
@@ -2027,6 +2028,17 @@ class HotReloadService(private val project: Project) {
    */
   internal fun routeFileForManualReload(filePath: String, preferOwningModule: Boolean, log: (String) -> Unit): String? =
     routeChangedFiles(listOf(filePath), preferOwningModule, log).firstOrNull()
+
+  /**
+   * The Android module for a manual reload of [filePath] when the build-script scan settles it, or `null` when the
+   * session's routing ([routeChangedFiles]) would ask Gradle, so the action takes [routeFileForManualReload] off the
+   * EDT too. Never runs Gradle.
+   */
+  internal fun settledAndroidModuleForManualReload(filePath: String): String? {
+    val scanned = hotReloadModuleGradlePathForFile(filePath) ?: return null
+    val baseDir = project.basePath?.let { File(it).absoluteFile } ?: return scanned
+    return scanned.takeUnless { scanRouteNeedsGradle(listOf(scanned), preferOwningModule = false) { appModuleGradlePath(baseDir, modulePaths(baseDir)) } }
+  }
 
   /** [hotReloadModuleGradlePathForFile], or what an earlier Gradle read says when the scan has no answer; never runs Gradle. */
   internal fun hotReloadModuleGradlePathOrKnown(filePath: String, preferOwningModule: Boolean): String? =
@@ -3621,8 +3633,38 @@ internal fun resolveGradleFailureReason(output: String, exit: Int, basePath: Str
   // `file:line:col unresolved reference: …` into the reason MCP, the HTTP bridge and ReloadOutcome read,
   // and is `""` unless the output carries an `e:` diagnostic.
   return base + otherFailedLegsNoteOrEmpty(output, base) +
+    missingReloadTaskRemedyOrEmpty(output) { basePath?.let { hotSwanModuleGradlePathsIn(File(it).absoluteFile) }.orEmpty() } +
     jdkMismatchRemedyOrEmpty(output) + nativeIncrementalCacheRemedyOrEmpty(output) +
     kotlinCompileErrorNoteOrEmpty(output, basePath)
+}
+
+/**
+ * Names the setting that chooses the Android reload module when Gradle says the chosen module has no `hotReload…` task
+ * at all (#69: `:core_test`, a helper app module without HotSwan). With Gradle's "not found" alone, the
+ * reporter tried "App Module Path", which does not choose it. [hotSwanModules] (the modules whose build scripts apply
+ * HotSwan, [hotSwanModuleGradlePathsIn]) is asked only on that failure.
+ *
+ * Not for a module that has HotSwan, where only the variant is missing (a renamed flavor, a Build Variant setting that
+ * names none): Gradle lists its other reload tasks ("Some candidates are: 'hotReload…'"), or its build script applies
+ * HotSwan. `""` for every other failure.
+ */
+internal fun missingReloadTaskRemedyOrEmpty(output: String, hotSwanModules: () -> List<String>): String {
+  val missing = Regex("""[Tt]ask '(hotReload[A-Za-z0-9]*)' not found in project '(:[^']*)'\.( Some candidates are: [^\n]*)?""")
+    .findAll(output)
+    .firstOrNull { it.groupValues[3].isEmpty() || !it.groupValues[3].contains("'hotReload") }
+    ?: return ""
+  val (task, module) = missing.destructured
+  val applying = hotSwanModules()
+  if (module in applying) return ""
+  val example = if (applying.isEmpty()) {
+    "for example `:app`"
+  } else {
+    "HotSwan is applied in the build script of ${applying.take(3).joinToString(", ") { "`$it`" }}"
+  }
+  return "\n\n[HotSwan] `$module` has no `$task` task. Android reloads run on the application module that applies " +
+    "`com.github.skydoves.compose.hotswan.compiler`: set Settings → Tools → Compose HotSwan → 'Gradle module path' " +
+    "to that module ($example). 'App Module Path' does not choose this module; it only names the module HotSwan " +
+    "reads the application ID and launcher activity from."
 }
 
 /**
@@ -4140,6 +4182,17 @@ internal fun resolveHotReloadModuleGradlePath(
 }
 
 /**
+ * Whether routing must ask Gradle ([GradleDiscovery]) instead of taking the build-script scan's answer: a file the scan
+ * routes nowhere, or, for Android, an application module the scan cannot name ([scanAppModule], [appModuleGradlePath]),
+ * so a library edit has no app to gather it.
+ */
+internal fun scanRouteNeedsGradle(
+  scanned: Collection<String?>,
+  preferOwningModule: Boolean,
+  scanAppModule: () -> String?,
+): Boolean = scanned.any { it == null } || (!preferOwningModule && scanAppModule() == null)
+
+/**
  * `true` if [moduleDir]'s build script applies the `com.android.application` AGP plugin, either directly
  * (`id("com.android.application")`, an `alias(libs.plugins.…Application)`, or the bare text) or through
  * a `build-logic` convention plugin applied by `id("…")` whose source calls
@@ -4206,7 +4259,26 @@ private fun conventionPluginsApplyingAndroidApplication(baseDir: File): Set<Stri
   conventionAgpIdsMemo.get(baseDir) { scanConventionPluginsApplyingAndroidApplication(baseDir) }
 
 /** The uncached walk behind [conventionPluginsApplyingAndroidApplication]. */
-private fun scanConventionPluginsApplyingAndroidApplication(baseDir: File): Set<String> {
+private fun scanConventionPluginsApplyingAndroidApplication(baseDir: File): Set<String> =
+  scanConventionPluginsApplying(baseDir) { src ->
+    Regex("""apply\(\s*["']com\.android\.application["']\s*\)""").containsMatchIn(src) ||
+      Regex("""apply\(\s*plugin\s*=\s*["']com\.android\.application["']""").containsMatchIn(src) ||
+      src.contains("com.android.application")
+  }
+
+/**
+ * The convention-plugin ids whose class applies the HotSwan plugin, by the same apply-graph walk as
+ * [conventionPluginsApplyingAndroidApplication], so a module that gets HotSwan from `id("…")` counts as applying it
+ * ([moduleShowsHotSwan]). Memoised like it ([conventionHotSwanIdsMemo]).
+ */
+private fun conventionPluginsApplyingHotSwan(baseDir: File): Set<String> =
+  conventionHotSwanIdsMemo.get(baseDir) { scanConventionPluginsApplying(baseDir, ::scriptAppliesHotSwan) }
+
+/**
+ * The `build-logic` convention ids whose implementation class, directly or through another convention id of the same
+ * build, satisfies [sourceApplies]. See [conventionPluginsApplyingAndroidApplication] for the walk.
+ */
+private fun scanConventionPluginsApplying(baseDir: File, sourceApplies: (String) -> Boolean): Set<String> {
   val buildLogicDirs = listOf(
     File(baseDir, "build-logic"),
     File(baseDir, "gradle/build-logic"),
@@ -4247,11 +4319,6 @@ private fun scanConventionPluginsApplyingAndroidApplication(baseDir: File): Set<
   }
   if (idToClass.isEmpty()) return emptySet()
 
-  fun sourceAppliesAgp(src: String): Boolean =
-    Regex("""apply\(\s*["']com\.android\.application["']\s*\)""").containsMatchIn(src) ||
-      Regex("""apply\(\s*plugin\s*=\s*["']com\.android\.application["']""").containsMatchIn(src) ||
-      src.contains("com.android.application")
-
   // Convention ids applied (transitively) by a given convention id's class.
   fun appliedConventionIds(id: String): Set<String> {
     val src = idToClass[id]?.let { classToSource[it] } ?: return emptySet()
@@ -4261,9 +4328,9 @@ private fun scanConventionPluginsApplyingAndroidApplication(baseDir: File): Set<
       .toSet()
   }
 
-  // A convention id applies AGP if its class applies `com.android.application` or, within
-  // CONVENTION_CHASE_MAX_DEPTH hops, applies a convention id that does. BFS with a visited set.
-  fun chasesAgp(rootId: String): Boolean {
+  // A convention id applies the plugin if its class does or, within CONVENTION_CHASE_MAX_DEPTH hops, applies a
+  // convention id that does. BFS with a visited set.
+  fun chases(rootId: String): Boolean {
     val seen = HashSet<String>()
     var frontier = setOf(rootId)
     var depth = 0
@@ -4272,7 +4339,7 @@ private fun scanConventionPluginsApplyingAndroidApplication(baseDir: File): Set<
       for (id in frontier) {
         if (!seen.add(id)) continue
         val src = idToClass[id]?.let { classToSource[it] } ?: continue
-        if (sourceAppliesAgp(src)) return true
+        if (sourceApplies(src)) return true
         next += appliedConventionIds(id)
       }
       frontier = next
@@ -4281,7 +4348,7 @@ private fun scanConventionPluginsApplyingAndroidApplication(baseDir: File): Set<
     return false
   }
 
-  return idToClass.keys.filterTo(HashSet()) { chasesAgp(it) }
+  return idToClass.keys.filterTo(HashSet()) { chases(it) }
 }
 
 /**
@@ -4302,10 +4369,17 @@ internal fun appModuleGradlePath(
 }
 
 /**
- * Recursively locates the application module directory under [baseDir], skipping `build`, `.gradle`,
- * `.git`, `src`, `build-logic` and hidden directories, and collecting every directory that has a build
- * file and passes [isApplicationModuleDir]. Ordered for a deterministic result: shallower first, then a
- * directory named `app` (or `app/<x>`), then lexicographic. Depth is bounded at 6.
+ * Recursively locates the application module directory under [baseDir] ([moduleDirsUnder]), among the directories
+ * that pass [isApplicationModuleDir]. A module that applies HotSwan ([moduleShowsHotSwan]) comes first, since only it
+ * has a `hotReload<Variant>` task; then shallower first, then a directory named `app` (or `app/<x>`), then
+ * lexicographic.
+ *
+ * `null` when no application module is visible, and also when none of the visible ones applies HotSwan while another
+ * module does (#69: a helper app module `:core_test` applying AGP directly, next to an `:app` whose AGP
+ * comes from a convention plugin this scan cannot read). Then the app that applies HotSwan is one the scan cannot
+ * recognise, so it names none and routing asks Gradle ([scanRouteNeedsGradle]). With HotSwan visible nowhere (applied
+ * from the root build script, or a convention plugin this scan cannot read), nothing argues against the recognised app
+ * module, and it is kept.
  *
  * Memoised per project root for [PROJECT_SCAN_MEMO_TTL_MS]: [isApplicationModuleDir] falls through to
  * [conventionPluginsApplyingAndroidApplication] for modules that do not apply AGP directly, and routing
@@ -4318,34 +4392,75 @@ private fun findApplicationModuleDir(baseDir: File): File? =
 
 /** The uncached walk behind [findApplicationModuleDir]. */
 private fun scanForApplicationModuleDir(baseDir: File): File? {
+  val modules = moduleDirsUnder(baseDir)
+  val apps = modules.filter { isApplicationModuleDir(it.dir, baseDir) }
+  if (apps.isEmpty()) return null
+  val ranked = apps.sortedWith(
+    compareBy(
+      { it.depth },
+      { if (it.rel == "app" || it.rel.startsWith("app/") || it.dir.name == "app") 0 else 1 },
+      { it.rel },
+    ),
+  )
+  ranked.firstOrNull { moduleShowsHotSwan(it.dir, baseDir) }?.let { return it.dir }
+  if (modules.any { it !in apps && moduleShowsHotSwan(it.dir, baseDir) }) return null
+  return ranked.first().dir
+}
+
+/** A module directory found by [moduleDirsUnder]: [depth] below the project root, [rel] its `/`-separated path. */
+private data class ModuleDir(val dir: File, val depth: Int, val rel: String)
+
+/**
+ * Every directory under [baseDir] with a build script, skipping `build`, `.gradle`, `.git`, `.idea`, `src`,
+ * `build-logic` and hidden directories. Depth is bounded at 6.
+ */
+private fun moduleDirsUnder(baseDir: File): List<ModuleDir> {
   val skip = setOf("build", ".gradle", ".git", ".idea", "src", "build-logic")
-  data class C(val dir: File, val depth: Int, val rel: String)
-  val found = ArrayList<C>()
+  val found = ArrayList<ModuleDir>()
   fun walk(dir: File, depth: Int) {
     if (depth > 6) return
     val children = dir.listFiles() ?: return
     for (c in children) {
       if (!c.isDirectory) continue
       if (c.name in skip || c.name.startsWith(".")) continue
-      val hasBuild = File(c, "build.gradle.kts").isFile || File(c, "build.gradle").isFile
-      if (hasBuild && isApplicationModuleDir(c, baseDir)) {
+      if (File(c, "build.gradle.kts").isFile || File(c, "build.gradle").isFile) {
         val rel = runCatching { baseDir.toPath().relativize(c.toPath()).toString() }
           .getOrNull()?.replace(File.separatorChar, '/') ?: c.name
-        found += C(c, depth, rel)
+        found += ModuleDir(c, depth, rel)
       }
       walk(c, depth + 1)
     }
   }
   walk(baseDir, 0)
-  if (found.isEmpty()) return null
-  return found.sortedWith(
-    compareBy(
-      { it.depth },
-      { if (it.rel == "app" || it.rel.startsWith("app/") || it.dir.name == "app") 0 else 1 },
-      { it.rel },
-    ),
-  ).first().dir
+  return found
 }
+
+/**
+ * `true` when [moduleDir]'s build script applies HotSwan where a text scan can see it: the plugin id or alias, the
+ * `hotSwanCompiler { }` block ([scriptAppliesHotSwan]), or an `id("…")` convention plugin whose `build-logic` class
+ * applies it ([conventionPluginsApplyingHotSwan]). A module HotSwan reaches only by the app's propagation answers
+ * `false`.
+ */
+internal fun moduleShowsHotSwan(moduleDir: File, baseDir: File): Boolean {
+  val buildFile = File(moduleDir, "build.gradle.kts").takeIf { it.isFile }
+    ?: File(moduleDir, "build.gradle").takeIf { it.isFile }
+    ?: return false
+  val text = runCatching { buildFile.readText() }.getOrNull() ?: return false
+  if (scriptAppliesHotSwan(text)) return true
+  val ids = appliedPluginIds(text)
+  return ids.isNotEmpty() && ids.any { it in conventionPluginsApplyingHotSwan(baseDir) }
+}
+
+/**
+ * Gradle paths of the modules whose build scripts apply HotSwan ([moduleShowsHotSwan]), application modules first:
+ * what the remedy for a missing reload task ([missingReloadTaskRemedyOrEmpty]) offers as the module to set. Walks the
+ * project once, so it is for a failed reload, never for routing.
+ */
+internal fun hotSwanModuleGradlePathsIn(baseDir: File): List<String> =
+  moduleDirsUnder(baseDir)
+    .filter { moduleShowsHotSwan(it.dir, baseDir) }
+    .sortedWith(compareBy({ if (isApplicationModuleDir(it.dir, baseDir)) 0 else 1 }, { it.depth }, { it.rel }))
+    .map { gradlePathForModuleDirIn(it.dir, baseDir) ?: (":" + it.rel.replace('/', ':')) }
 
 /** Pure twin of `HotReloadService.gradlePathForModuleDir` (settings-aware path). */
 internal fun gradlePathForModuleDirIn(moduleDir: File, baseDir: File): String? {
@@ -5989,6 +6104,9 @@ internal val appModuleDirMemo = ProjectScanMemo<java.util.Optional<File>>(PROJEC
 
 /** Memo of [conventionPluginsApplyingAndroidApplication], the build-logic walk. */
 internal val conventionAgpIdsMemo = ProjectScanMemo<Set<String>>(PROJECT_SCAN_MEMO_TTL_MS)
+
+/** Memo of [conventionPluginsApplyingHotSwan], the same walk asking about HotSwan. */
+internal val conventionHotSwanIdsMemo = ProjectScanMemo<Set<String>>(PROJECT_SCAN_MEMO_TTL_MS)
 
 /**
  * Memo of [anyIosEntryModuleAppliesPluginIn], the iOS entry scan, which reads source files and is the most

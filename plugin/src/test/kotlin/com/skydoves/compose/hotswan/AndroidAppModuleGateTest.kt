@@ -98,6 +98,25 @@ class AndroidAppModuleGateTest : BasePlatformTestCase() {
     )
   }
 
+  /**
+   * Issue #69 (Issue 3): `:app` applies AGP through a convention plugin and HotSwan by alias, so its script has no
+   * AGP text. It exists and it is the app, so "':app' module not found. Set the App Module Path" is false and asks the
+   * user to set App Module Path to the `:app` it already is.
+   */
+  fun testAnAppModuleThatAppliesHotSwanThroughAConventionPluginIsNotReportedMissing() {
+    val appDir = java.io.File(project.basePath!!, "app")
+    assertFalse("the fixture project must not already have an app module: $appDir", appDir.exists())
+    try {
+      java.io.File(appDir, "build.gradle.kts").apply { parentFile.mkdirs() }.writeText(
+        "plugins {\n    id(\"com.example.convention.application.compose\")\n    alias(libs.plugins.hotswan.compiler)\n}\n",
+      )
+      val logs = logsFromStart(listOf("emulator-9999"))
+      assertFalse("':app' exists and applies HotSwan. Logged: $logs", logs.any { it.contains(appModuleNotFound) })
+    } finally {
+      appDir.deleteRecursively()
+    }
+  }
+
   fun testMixedAndroidAndIosSessionStillResolvesTheAndroidAppModule() {
     val logs = logsFromStart(listOf("emulator-9999", "${IOS_SERIAL_PREFIX}TEST-UDID-0001"))
     assertTrue(

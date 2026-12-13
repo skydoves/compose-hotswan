@@ -339,6 +339,148 @@ class ResolveHotReloadModuleGradlePathTest {
     assertEquals(":designsystem", resolveHotReloadModuleGradlePath(tmp.root, f.absolutePath))
   }
 
+  /**
+   * Issue #69 (Issue 3), the reporter's layout: `:app` applies AGP through a convention plugin and HotSwan by
+   * alias, and `:core_test` is a helper app module that applies AGP directly and has no HotSwan. The convention here
+   * is registered nowinandroid style (`id = libs.plugins.….get().pluginId`), one of the shapes the build-logic scan
+   * cannot tie to its class, so the only application module the scan can see is `:core_test`.
+   */
+  private fun issue69Project() {
+    write("settings.gradle.kts", """
+      rootProject.name = "example"
+      includeBuild("build-logic")
+      include(":app")
+      include(":core_test")
+      include(":feature:home")
+    """.trimIndent())
+    write("build-logic/convention/build.gradle.kts", """
+      plugins { `kotlin-dsl` }
+      gradlePlugin {
+        plugins {
+          register("androidApplicationCompose") {
+            id = libs.plugins.example.convention.application.compose.get().pluginId
+            implementationClass = "AndroidApplicationComposeConventionPlugin"
+          }
+        }
+      }
+    """.trimIndent())
+    write(
+      "build-logic/convention/src/main/kotlin/AndroidApplicationComposeConventionPlugin.kt",
+      """
+      class AndroidApplicationComposeConventionPlugin : Plugin<Project> {
+        override fun apply(target: Project) {
+          with(target) { apply(plugin = "com.android.application") }
+        }
+      }
+      """.trimIndent(),
+    )
+    write("app/build.gradle.kts", """
+      plugins {
+          id("com.example.convention.application.compose")
+          alias(libs.plugins.hotswan.compiler)
+      }
+    """.trimIndent())
+    write("core_test/build.gradle.kts", """
+      plugins {
+          alias(libs.plugins.android.application)
+      }
+    """.trimIndent())
+    write("feature/home/build.gradle.kts", """plugins { id("com.example.convention.library") }""")
+  }
+
+  @Test fun `issue 69 - a helper app module without HotSwan is never the reload target`() {
+    issue69Project()
+    val libraryEdit = write("feature/home/src/main/kotlin/com/x/Home.kt", "fun Home() {}")
+    val appEdit = write("app/src/main/kotlin/com/x/MainActivity.kt", "class MainActivity")
+    // The scan cannot see `:app`'s AGP apply, and the one application module it can see has no HotSwan while another
+    // module applies it: the scan names no app, which is what sends routing to Gradle (`routeChangedFiles`).
+    assertNull(appModuleGradlePath(tmp.root))
+    assertTrue(scanRouteNeedsGradle(listOf(":feature:home"), preferOwningModule = false) { appModuleGradlePath(tmp.root) })
+    assertEquals(":feature:home", resolveHotReloadModuleGradlePath(tmp.root, libraryEdit.absolutePath))
+    assertEquals(":app", resolveHotReloadModuleGradlePath(tmp.root, appEdit.absolutePath))
+  }
+
+  @Test fun `issue 69 - Gradle's answer then routes both edits through the app`() {
+    issue69Project()
+    val libraryEdit = write("feature/home/src/main/kotlin/com/x/Home.kt", "fun Home() {}")
+    val appEdit = write("app/src/main/kotlin/com/x/MainActivity.kt", "class MainActivity")
+    // What `discovery.init.gradle` reports for this build: both are application modules, only `:app` has a reload task.
+    val discovered = listOf(
+      DiscoveredModule(":app", File(tmp.root, "app"), listOf("com.android.application", GradleDiscovery.HOTSWAN_PLUGIN_ID), listOf("hotReloadDebug", "installDebug")),
+      DiscoveredModule(":core_test", File(tmp.root, "core_test"), listOf("com.android.application"), listOf("installDebug")),
+      DiscoveredModule(":feature:home", File(tmp.root, "feature/home"), listOf("com.android.library", GradleDiscovery.HOTSWAN_PLUGIN_ID), emptyList()),
+    )
+    assertEquals(":app", GradleDiscovery.route(discovered, libraryEdit.absolutePath, preferOwningModule = false))
+    assertEquals(":app", GradleDiscovery.route(discovered, appEdit.absolutePath, preferOwningModule = false))
+  }
+
+  @Test fun `an application module that applies HotSwan wins over one that does not, whatever the names`() {
+    // Both are visible to the scan. By depth and name alone `:core_test` sorts first.
+    write("settings.gradle.kts", "include(\":mobile\")\ninclude(\":core_test\")\ninclude(\":core:ui\")")
+    write("mobile/build.gradle.kts", """
+      plugins {
+        alias(libs.plugins.android.application)
+        alias(libs.plugins.hotswan.compiler)
+      }
+    """.trimIndent())
+    write("core_test/build.gradle.kts", "plugins { alias(libs.plugins.android.application) }")
+    write("core/ui/build.gradle.kts", "plugins { id(\"com.android.library\") }")
+    val libraryEdit = write("core/ui/src/main/kotlin/A.kt", "val a = 1")
+    assertEquals(":mobile", appModuleGradlePath(tmp.root))
+    assertEquals(":mobile", resolveHotReloadModuleGradlePath(tmp.root, libraryEdit.absolutePath))
+  }
+
+  @Test fun `a shallower app named app loses to a deeper one that applies HotSwan`() {
+    write("settings.gradle.kts", "include(\":app\")\ninclude(\":apps:phone\")")
+    write("app/build.gradle.kts", "plugins { id(\"com.android.application\") }")
+    write("apps/phone/build.gradle.kts", """
+      plugins {
+        id("com.android.application")
+        id("com.github.skydoves.compose.hotswan.compiler")
+      }
+    """.trimIndent())
+    assertEquals(":apps:phone", appModuleGradlePath(tmp.root))
+  }
+
+  @Test fun `HotSwan applied through a convention plugin counts as applied`() {
+    write("settings.gradle.kts", "include(\":mobile\")\ninclude(\":core_test\")")
+    write("build-logic/convention/build.gradle.kts", """
+      gradlePlugin {
+        plugins {
+          register("androidApplication") {
+            id = "example.android.application"
+            implementationClass = "AndroidApplicationConventionPlugin"
+          }
+        }
+      }
+    """.trimIndent())
+    write(
+      "build-logic/convention/src/main/kotlin/AndroidApplicationConventionPlugin.kt",
+      """
+      class AndroidApplicationConventionPlugin : Plugin<Project> {
+        override fun apply(target: Project) {
+          with(target.pluginManager) {
+            apply("com.android.application")
+            apply("com.github.skydoves.compose.hotswan.compiler")
+          }
+        }
+      }
+      """.trimIndent(),
+    )
+    write("mobile/build.gradle.kts", "plugins { id(\"example.android.application\") }")
+    write("core_test/build.gradle.kts", "plugins { alias(libs.plugins.android.application) }")
+    assertEquals(":mobile", appModuleGradlePath(tmp.root))
+  }
+
+  @Test fun `with HotSwan visible nowhere the recognised app module is still the target`() {
+    // HotSwan applied from the root build script: no module script shows it, so there is no evidence against `:app`.
+    write("settings.gradle.kts", "include(\":app\")\ninclude(\":core:ui\")")
+    write("build.gradle.kts", "subprojects { apply(plugin = \"com.github.skydoves.compose.hotswan.compiler\") }")
+    write("app/build.gradle.kts", "plugins { id(\"com.android.application\") }")
+    write("core/ui/build.gradle.kts", "plugins { id(\"com.android.library\") }")
+    assertEquals(":app", appModuleGradlePath(tmp.root))
+  }
+
   @Test fun `app-shaped dir name app-android still detected as fallback target`() {
     write("settings.gradle.kts", """
       include(":app-android")

@@ -240,10 +240,10 @@ internal fun deriveIosDeltaAbsentDecls(
   if (manifestJson == null) return emptyList()
   val stamp = parseManifestStamp(manifestJson) ?: return emptyList()
   if (stamp.status != MANIFEST_STAMP_STATUS_OK || stamp.sources.isEmpty()) return emptyList()
-  // The device's set, by bare name: `reloadableDecls[].key` carries a parameter list for a function and none for a
-  // property, and the consumer only asks about the latter.
+  // The device's set, by bare name: `reloadableDecls[].key` carries a parameter list for a function and receiver tokens
+  // for an extension property ([declKeyBareName] drops both), and the consumer matches properties by fq-name alone.
   val onDevice = parseReloadableDecls(manifestJson)
-    .mapTo(HashSet()) { it.key.substringBefore('(').trim() }
+    .mapTo(HashSet()) { declKeyBareName(it.key) }
   if (onDevice.isEmpty()) return emptyList()
   // Which file a name was declared in, across the whole module. `reloadableDecls[].key` is `pkg.Name` with no file,
   // while the promoted symbol a delta imports is `Name$hs$<sha256 of the file path>`, because two files of one package

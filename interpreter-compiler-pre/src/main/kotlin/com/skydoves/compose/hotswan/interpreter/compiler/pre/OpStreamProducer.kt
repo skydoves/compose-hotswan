@@ -9048,6 +9048,19 @@ public object OpStreamProducer {
   }
 
   /**
+   * The manifest key of a top-level [property]: its fq-name followed by its accessor's [receiverKeyToken]s, e.g.
+   * `org.koin.ksp.generated.module^ext:com.example.a.di.AModule`. Kotlin tells `val A.module` from `val B.module` in one
+   * package by the receiver, and Koin's KSP declares exactly that in every module (issue #82). There is no parameter list,
+   * so the key never equals `fun A.module()`'s `module(^ext:A)`, and a property without a receiver keeps its bare fq-name.
+   * Null when [property] has no resolvable fq-name.
+   */
+  internal fun stableKey(property: IrProperty): String? {
+    val fqName = property.fqNameWhenAvailable?.asString() ?: return null
+    val accessor = property.getter ?: property.setter ?: return fqName
+    return fqName + accessor.receiverParams().joinToString(",") { it.receiverKeyToken() }
+  }
+
+  /**
    * The dispatch id of a callee `@Composable`, `"<fqName>(<loweredParamTypeFqns>)".hashCode()`, identical to the
    * runtime's `hotswanFunKey(...)` and the post-lowering `composableFunKey(...)`. Null without a resolvable fq-name.
    * Derived from [stableKey], so the key string has one derivation in this module.

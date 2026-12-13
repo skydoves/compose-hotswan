@@ -181,4 +181,43 @@ class IosDeltaAdditionRecarryTest {
       resetHotReloadDaemonStateForTesting()
     }
   }
+
+  @Test
+  fun `an added extension property is never taken for a carried name`() {
+    // Issue #82: a property key carries its receiver (`tint^ext:…Theme`). Against a baseline keyed before that, an edit
+    // to `val Theme.tint` reads as `tint` removed and `tint^ext:…Theme` added, while a plain `tint` of a changed file
+    // can make the bare name a carried one. Taken as carried, the delta would ship and every compiled caller of
+    // `Theme.tint` outside it would keep the old value.
+    val extension = "com.example.app.screens.tint^ext:com.example.app.Theme"
+    val candidate = IosDeltaCandidate(
+      modified = listOf(sessionCard),
+      added = listOf(extension),
+      removed = listOf("com.example.app.screens.tint"),
+      adapterEligible = setOf(sessionCard),
+      fingerprints = mapOf(sessionCard to "card-s1", extension to "tint-2"),
+    )
+    val carried = setOf("com.example.app.screens.tint")
+    var built = false
+    val route = iosDeltaRouteFor(
+      candidate = candidate,
+      carried = listOf(sessionCard),
+      delta = File("extension-delta.dylib"),
+      containerPresent = true,
+      warmRestartedImage = null,
+      build = {
+        built = true
+        null
+      },
+      carriedAbsent = carried,
+    )
+    assertEquals(
+      IosDeltaRoute.Fallback(
+        "the edit adds [$extension], which this delta does not carry — the running app has no site for them and " +
+          "the image would not load",
+      ),
+      route,
+    )
+    assertFalse("refused before any delta was built", built)
+    assertEquals(emptyMap<String, String>(), iosCarriedAdditionFingerprints(candidate, carried))
+  }
 }

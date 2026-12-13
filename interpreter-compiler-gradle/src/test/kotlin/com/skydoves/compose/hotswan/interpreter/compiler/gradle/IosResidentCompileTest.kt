@@ -533,6 +533,18 @@ class IosResidentCompileTest {
     assertEquals(listOf("/m/B.kt"), IosResidentCompile.unitFiles(listOf("/m/B.kt"), emptyList(), emptyList(), rows, recorded))
   }
 
+  @Test fun `an extension property declares its bare name, which the compiler matches the delta's names by`() {
+    // Its row key carries the receiver (`p.X^ext:p.R`, issue #82), but the compiler finds what a name promotes by
+    // `IrProperty.fqNameWhenAvailable`, which has none, so C still declares `p.X`.
+    fun row(key: String, source: String) = ManifestText.Row(key, source, "{}")
+    val rows = listOf(row("p.Y()", "/m/B.kt"), row("p.X^ext:p.R", "/m/C.kt"))
+    val recorded = setOf("/m/B.kt", "/m/C.kt")
+    assertEquals(
+      listOf("/m/B.kt", "/m/C.kt"),
+      IosResidentCompile.unitFiles(listOf("/m/B.kt"), emptyList(), listOf("p.X"), rows, recorded),
+    )
+  }
+
   @Test fun `a name the delta must define is never left to a file the unit cannot compile`() {
     // A declares X; B's edit declares X too, so the delta must define X and the compiler matches it by name in both.
     val a = source("A.kt", "package p\n\nprivate val X = 1\n")

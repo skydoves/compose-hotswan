@@ -470,6 +470,68 @@ class HotReloadIosCrossModuleManifestTest {
     )
   }
 
+  /**
+   * Koin's KSP writes `val <X>Module.module` into `org.koin.ksp.generated` in every module with a `@Module` class
+   * (issue #82). Two distinct declarations, so the producer keys each with its receiver
+   * (`OpStreamManifestPropertyKeyTest` pins that half); these rows are what each module's manifest then holds.
+   */
+  private fun koinRow(key: String) = Triple(key, "koin-$key", false)
+
+  @Test(timeout = 10_000)
+  fun `Koin's module property keyed WITHOUT its receiver refuses every reload as declared twice`() {
+    // What the producer wrote before the receiver joined the key: one string in both modules.
+    val own = module(
+      "shared",
+      v2Manifest(listOf(Triple("app.Root()", "same", true), koinRow("org.koin.ksp.generated.module"))),
+      "app.Root()",
+    )
+    val dep = module(
+      "feature-a",
+      v2Manifest(listOf(Triple("ui.Header()", "EDITED", true), koinRow("org.koin.ksp.generated.module"))),
+      "ui.Header()",
+    )
+    val result = pushOpStreamReloadOverSocket(
+      documents = documentsWithPort(deadPort()),
+      manifestFile = own,
+      dependencyManifestFiles = listOf(dep),
+      buildId = "b",
+      pluginVersion = "v",
+      baselineFile = baselineOf(mapOf("app.Root()" to "same", "ui.Header()" to "old")),
+      connectTimeoutMs = 300,
+      readTimeoutMs = 300,
+    )
+    assertEquals(
+      OpStreamPushResult.NotApplicable("declared in more than one module: [org.koin.ksp.generated.module]"),
+      result,
+    )
+  }
+
+  @Test(timeout = 15_000)
+  fun `Koin's module property keyed WITH its receiver lets an edit in another module through`() {
+    val ownKoin = koinRow("org.koin.ksp.generated.module^ext:com.example.app.di.AppModule")
+    val depKoin = koinRow("org.koin.ksp.generated.module^ext:com.example.a.di.AModule")
+    val own = module("shared", v2Manifest(listOf(Triple("app.Root()", "same", true), ownKoin)), "app.Root()")
+    val dep = module("feature-a", v2Manifest(listOf(Triple("ui.Header()", "EDITED", true), depKoin)), "ui.Header()")
+    val baseline = baselineOf(
+      mapOf("app.Root()" to "same", "ui.Header()" to "old", ownKoin.first to ownKoin.second, depKoin.first to depKoin.second),
+    )
+    FakeReloadServer(Messages.OpStreamReloadResponse.Ok(installedCount = 1)).use { server ->
+      server.start()
+      val result = pushOpStreamReloadOverSocket(
+        documents = documentsWithPort(server.port),
+        manifestFile = own,
+        dependencyManifestFiles = listOf(dep),
+        buildId = "b",
+        pluginVersion = "v",
+        baselineFile = baseline,
+      )
+      server.awaitDone()
+      assertEquals(OpStreamPushResult.Applied(installedCount = 1, port = server.port), result)
+      val request = server.received.get() ?: error("the server never received a request")
+      assertEquals(setOf(declKeyToFunKey("ui.Header()")), request.streams.keys)
+    }
+  }
+
   @Test(timeout = 10_000)
   fun `crossManifestDuplicateKeys ignores duplicates WITHIN one manifest but catches them across`() {
     fun d(k: String) = ReloadableDecl(k, "fp", true)

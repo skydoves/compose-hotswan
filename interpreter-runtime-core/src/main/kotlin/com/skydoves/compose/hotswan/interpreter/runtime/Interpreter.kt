@@ -95,7 +95,8 @@ public object Interpreter {
    *
    * Also false on a device before Android publishes the Application, while its constructor and `attachBaseContext`
    * run ([applicationPublished]): nothing can start a dispatcher there yet, so no bootstrap is tried and nothing is
-   * remembered (#75). A coroutine shim does not ask this, so a coroutine written in the Application still fails there.
+   * remembered (#75). A coroutine shim does not ask this, so a coroutine written in the Application
+   * still fails there.
    *
    * Where the process was built to hot reload, the bootstrap's error propagates as it always has, because
    * running compiled there would hide a broken setup behind an app that simply never reloads: on a device

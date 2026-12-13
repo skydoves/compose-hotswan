@@ -83,6 +83,8 @@ class HotSwanConfigurable(private val project: Project) : Configurable {
     // App Module Path
     appModulePathField = JTextField(settings.appModulePath, 30).apply {
       toolTipText = "<html>Gradle module path of the Android app that produces the APK.<br>" +
+        "HotSwan reads its application ID and launcher activity from this module.<br>" +
+        "It does not choose the module hot reload runs on: that is <b>Gradle module path</b> under Hot Reload.<br>" +
         "For KMP projects with nested modules, use the full path (e.g. <b>:app:androidApp</b>).<br>" +
         "Standard projects typically use <b>:app</b>.</html>"
     }
@@ -278,9 +280,11 @@ class HotSwanConfigurable(private val project: Project) : Configurable {
     gbc.gridwidth = 1
 
     v2ModulePathField = JTextField(settings.v2GradleModulePath, 30).apply {
-      toolTipText = "Gradle module the hotReload task runs on (e.g. :feature:home). Empty = auto-detect from the active editor file."
+      toolTipText = "<html>Gradle module every Android reload runs <b>hotReload&lt;Variant&gt;</b> on: the application module " +
+        "that applies the HotSwan plugin (e.g. <b>:app</b>).<br>Empty = auto-detect from the build scripts and the edited file. " +
+        "Set it when a reload runs on the wrong module.</html>"
     }
-    v2ModulePathField?.let { setPlaceholder(it, "auto-detect from active file (e.g. :feature:home)") }
+    v2ModulePathField?.let { setPlaceholder(it, "auto-detect (e.g. :app)") }
     addLabelAndField(panel, gbc, row++, "Gradle module path:", v2ModulePathField!!)
 
     v2PortField = JTextField(settings.v2HotReloadPort.toString(), 30).apply {

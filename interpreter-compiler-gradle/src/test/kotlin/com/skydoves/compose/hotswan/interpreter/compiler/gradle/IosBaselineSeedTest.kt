@@ -792,6 +792,171 @@ class IosBaselineSeedTest {
     )
   }
 
+  // ── after a HotSwan upgrade the installed build's copies were written in an earlier schema ──
+
+  /**
+   * Issue #82's upgrade path, measured on the KotlinConf simulator before this was written. A pre-upgrade seed kept the
+   * installed build's manifest, which names `val R.res` by its bare fq-name (schema 4). After the upgrade the same
+   * sources compile to `app.res^ext:app.R` (schema 5). A rebuild that does not relink the app leaves the install clock
+   * where it was, so the clocks admit that copy for as long as the image lives; diffed key by key, every extension
+   * property read as one removed and one added, and the first save of every launch paid a full reload. This build's
+   * manifest of the same sources describes the installed build in the schema the gate diffs.
+   */
+  @Test
+  fun `after a HotSwan upgrade the installed build is seeded in THIS build's schema, in every launch`() {
+    withLaunchWitness {
+      val app = ProjectBuilder.builder().withName("app").build()
+      val src = ManifestStampTestSupport.sourceFile(File(app.projectDir, "src"), text = "package app\nval R.res get() = 1\n")
+      val manifest = app.layout.buildDirectory.file("generated/hotswan-v2/$MANIFEST_NAME").get().asFile
+      manifestInSchema(manifest, 5, listOf(src), V5_DECLS)
+      assertTrue(manifest.setLastModified(3_000_000L)) // the upgrade's rebuild, which did not relink the install
+      val copy = File(manifest.parentFile, MANIFEST_NAME + INSTALLED_BUILD_SUFFIX)
+      manifestInSchema(copy, 4, listOf(src), V4_DECLS)
+      val copyStamp = File(manifest.parentFile, copy.name + PREBUILD_STAMP_SUFFIX).apply { writeText("2000000") }
+      val shard = File(manifest.parentFile, BASELINE_SHARD_FILE_NAME)
+      val documents = File(createTempDirectory(), "CONTAINER-A/Documents").apply { mkdirs() }
+      val marker = File(documents, HOTSWAN_CONTAINER_MARKER_NAME).apply { writeText("") }
+      assertTrue(marker.setLastModified(2_500_000L)) // launch L1, on the installed build
+      val task = app.tasks.register("hotswanReloadProbe", HotReloadIosTask::class.java).get()
+      task.manifestFile.set(manifest)
+      task.baselineFingerprintFile.set(shard)
+      val notes = mutableListOf<String>()
+      fun seed() = task.seedBaselineFromInstalledBuild(
+        documents = documents,
+        udidValue = "SIM-A",
+        bundleValue = "com.example.app",
+        note = { notes += it },
+        installedAtMillis = { _, _ -> 2_000_000L },
+      )
+      fun baseline() = splitBaselineShard(EmittedClassFingerprint.parse(shard.readText())).first
+
+      seed()
+      assertEquals(
+        "THE POINT: the baseline names every declaration as the live manifest does: $notes",
+        mapOf("app.Home()" to "H1", "app.res^ext:app.R" to "P1"),
+        baseline(),
+      )
+      assertTrue("…and says the installed build's data was an earlier HotSwan's: $notes", notes.any { "earlier HotSwan" in it })
+      assertEquals("the kept copy is in this build's schema now", 5, iosManifestSchemaOf(copy))
+      assertEquals("…still for the same install", "2000000", copyStamp.readText().trim())
+
+      // The session's edit, its full reload in L1, then a relaunch: nothing on disk proves the installed build but the copy.
+      src.writeText("package app\nval R.res get() = 2\n")
+      manifestInSchema(manifest, 5, listOf(src), V5_DECLS.replace("P1", "P2"))
+      assertTrue(manifest.setLastModified(4_000_000L))
+      task.promoteBaselineFingerprint(
+        containerId = "CONTAINER-A",
+        udidValue = "SIM-A",
+        consumed = true,
+        launchStamp = iosContainerLaunchStamp(documents),
+      )
+      assertEquals("a FULL promoted the edit in L1", "P2", baseline()["app.res^ext:app.R"])
+      assertTrue(marker.setLastModified(5_000_000L)) // the relaunch
+      notes.clear()
+      seed()
+      assertEquals(
+        "the next launch re-seeds the installed build from the kept copy, in this schema, with no full reload: $notes",
+        mapOf("app.Home()" to "H1", "app.res^ext:app.R" to "P1"),
+        baseline(),
+      )
+    }
+  }
+
+  @Test
+  fun `an earlier HotSwan's copy whose sources moved since is refused by name, never diffed`() {
+    val dir = tmpDir()
+    val src = ManifestStampTestSupport.sourceFile(File(dir, "src"), text = "package app\n")
+    val copy = manifestInSchema(File(dir, MANIFEST_NAME + INSTALLED_BUILD_SUFFIX), 4, listOf(src), V4_DECLS)
+    File(dir, copy.name + PREBUILD_STAMP_SUFFIX).writeText("2000000")
+    src.writeText("package app // edited after the install\n")
+    val manifest = manifestInSchema(File(dir, MANIFEST_NAME), 5, listOf(src), V5_DECLS)
+    assertTrue(manifest.setLastModified(3_000_000L))
+    assertEquals("the clocks alone admit the copy", copy, iosInstalledBuildCopy(manifest, 2_000_000L))
+    assertNull("…and its keys would be diffed against another schema's", iosBaselineSeedSource(manifest, 2_000_000L))
+    val refusal = iosBaselineSeedRefusal(manifest, 2_000_000L)
+    assertNotNull(refusal)
+    assertTrue(refusal!!, "NOT seeded" in refusal && "earlier HotSwan" in refusal && "v4" in refusal && "v5" in refusal)
+  }
+
+  @Test
+  fun `with the schema rule switched off an earlier HotSwan's copy seeds as it did before schema 5`() {
+    val dir = tmpDir()
+    val src = ManifestStampTestSupport.sourceFile(File(dir, "src"), text = "package app\n")
+    val copy = manifestInSchema(File(dir, MANIFEST_NAME + INSTALLED_BUILD_SUFFIX), 4, listOf(src), V4_DECLS)
+    File(dir, copy.name + PREBUILD_STAMP_SUFFIX).writeText("2000000")
+    val manifest = manifestInSchema(File(dir, MANIFEST_NAME), 5, listOf(src), V5_DECLS)
+    assertTrue(manifest.setLastModified(3_000_000L))
+    assertEquals("on: this build's data of the same sources", manifest, iosBaselineSeedSource(manifest, 2_000_000L))
+    val prior = System.getProperty("hotswan.test.iosSeedSchemaRule")
+    try {
+      System.setProperty("hotswan.test.iosSeedSchemaRule", "false")
+      assertEquals("off: the copy, in the schema it was written in", copy, iosBaselineSeedSource(manifest, 2_000_000L))
+      assertNull("…and nothing is refused for it", iosBaselineSeedRefusal(manifest, 2_000_000L))
+    } finally {
+      if (prior == null) System.clearProperty("hotswan.test.iosSeedSchemaRule") else System.setProperty("hotswan.test.iosSeedSchemaRule", prior)
+    }
+  }
+
+  @Test
+  fun `the edited module's pre-build snapshot describes its installed build in this schema`() {
+    val dir = tmpDir()
+    val src = ManifestStampTestSupport.sourceFile(File(dir, "src"), text = "package app\n")
+    val copy = manifestInSchema(File(dir, MANIFEST_NAME + INSTALLED_BUILD_SUFFIX), 4, listOf(src), V4_DECLS)
+    File(dir, copy.name + PREBUILD_STAMP_SUFFIX).writeText("2000000")
+    // The upgrade's rebuild compiled the installed sources after the install, so the clocks refuse its snapshot.
+    val snapshot = manifestInSchema(File(dir, MANIFEST_NAME + PREBUILD_MANIFEST_SUFFIX), 5, listOf(src), V5_DECLS)
+    assertTrue(snapshot.setLastModified(3_500_000L))
+    File(dir, snapshot.name + PREBUILD_STAMP_SUFFIX).writeText("2500000")
+    src.writeText("package app // this save's edit\n")
+    val manifest = manifestInSchema(File(dir, MANIFEST_NAME), 5, listOf(src), V5_DECLS.replace("H1", "H2"))
+    assertTrue(manifest.setLastModified(4_000_000L))
+    assertEquals(IosBaselineSeedChoice(snapshot, redescribed = copy), iosBaselineSeedChoice(manifest, 2_000_000L))
+    assertNull(iosBaselineSeedRefusal(manifest, 2_000_000L))
+  }
+
+  @Test
+  fun `a degraded walk of the same sources never stands in for the installed build`() {
+    val dir = tmpDir()
+    val src = ManifestStampTestSupport.sourceFile(File(dir, "src"), text = "package app\n")
+    val copy = manifestInSchema(File(dir, MANIFEST_NAME + INSTALLED_BUILD_SUFFIX), 4, listOf(src), V4_DECLS)
+    File(dir, copy.name + PREBUILD_STAMP_SUFFIX).writeText("2000000")
+    val manifest = manifestInSchema(File(dir, MANIFEST_NAME), 5, listOf(src), V5_DECLS, status = "degraded:declaration-walk-failed")
+    assertTrue(manifest.setLastModified(3_000_000L))
+    assertNull(iosBaselineSeedSource(manifest, 2_000_000L))
+    assertNotNull(iosBaselineSeedRefusal(manifest, 2_000_000L))
+    // Control: the same state with a complete walk is admitted, so the refusal above is the status's.
+    manifestInSchema(manifest, 5, listOf(src), V5_DECLS)
+    assertTrue(manifest.setLastModified(3_000_000L))
+    assertEquals(manifest, iosBaselineSeedSource(manifest, 2_000_000L))
+  }
+
+  @Test
+  fun `a manifest's schema is read from its head, and from the whole file when the head lacks it`() {
+    val dir = tmpDir()
+    fun schemaOf(text: String) = iosManifestSchemaOf(File(dir, "m.json").apply { writeText(text) })
+    assertEquals(5, schemaOf("{\n  \"schemaVersion\": 5,\n  \"count\": 0\n}"))
+    assertEquals(4, schemaOf("""{"schemaVersion":4,"count":0}"""))
+    assertEquals("not first: the full parse answers", 3, schemaOf("""{"count": 0, "schemaVersion": 3}"""))
+    assertEquals("a nested field is not the manifest's", null, schemaOf("""{"build": {"schemaVersion": 9}}"""))
+    assertNull(schemaOf("{}"))
+    assertNull(iosManifestSchemaOf(File(dir, "absent.json")))
+  }
+
+  /** A manifest of [schema] whose build stamp covers [sources]. */
+  private fun manifestInSchema(
+    file: File,
+    schema: Int,
+    sources: List<File>,
+    decls: String,
+    status: String = MANIFEST_STAMP_STATUS_OK,
+  ): File = file.apply {
+    parentFile.mkdirs()
+    writeText(
+      """{"schemaVersion": $schema, "count": 0, "build": ${ManifestStampTestSupport.stampJson(sources, module = "app", status = status)}, """ +
+        """"composables": [], "reloadableDecls": [$decls]}""",
+    )
+  }
+
   // ── helpers ──
 
   private fun createTempDirectory(): File =
@@ -830,5 +995,13 @@ class IosBaselineSeedTest {
 
   private companion object {
     const val MANIFEST_NAME: String = "op-stream-manifest.json"
+
+    /** One build's declarations as a pre-#82 HotSwan named them: `val R.res` by its bare fq-name. */
+    const val V4_DECLS: String =
+      """{"key": "app.Home()", "fp": "H1", "covered": true}, {"key": "app.res", "fp": "P1", "covered": false}"""
+
+    /** …and as this build names them. */
+    const val V5_DECLS: String =
+      """{"key": "app.Home()", "fp": "H1", "covered": true}, {"key": "app.res^ext:app.R", "fp": "P1", "covered": false}"""
   }
 }

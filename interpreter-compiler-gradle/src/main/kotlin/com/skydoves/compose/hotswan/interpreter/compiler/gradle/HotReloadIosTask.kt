@@ -2512,17 +2512,21 @@ public abstract class HotReloadIosTask : DefaultTask() {
       val seedableManifests = seedable.map { it.second }.toSet()
       for ((_, manifest) in pairs) if (manifest !in seedableManifests) keepIosInstalledBuildManifestIfProven(manifest, installedAt)
       val seeded = mutableListOf<String>()
+      val redescribed = mutableListOf<String>()
       // Refusals are reported once below rather than per shard, so the one that matters is not buried.
       val refused = mutableListOf<String>()
       for ((shard, manifest) in seedable) {
-        val source = iosBaselineSeedSource(manifest, installedAt)
+        val choice = iosBaselineSeedChoice(manifest, installedAt)
+        val source = choice?.source
         if (source == null) iosBaselineSeedRefusal(manifest, installedAt)?.let { refused += it }
         if (source != null) {
           promoteBaselineShard(shard, source, containerId, udidValue, consumed = true, note, launchStamp = null, liveManifest = manifest)
-          // …and keeps it, so a relaunch can seed again once the live manifest and the snapshot are gone.
+          // …and keeps it, so a relaunch can seed again once the live manifest and the snapshot are gone. A
+          // re-described source replaces an earlier HotSwan's copy here, so the next launch reads this schema.
           keepIosInstalledBuildManifest(manifest, source, installedAt)
           // `<module>/build/generated/hotswan-v2/<shard>`: the module dir is four parents up.
           seeded += generatedSidecarModuleName(shard)
+          if (choice.redescribed != null) redescribed += generatedSidecarModuleName(shard)
         }
         // Single-use (see [PREBUILD_MANIFEST_SUFFIX]) and dropped last, because the promote above may be
         // reading this very file. Dropped whether used or refused, so a later reload never reads it: its
@@ -2534,6 +2538,7 @@ public abstract class HotReloadIosTask : DefaultTask() {
         }
       }
       if (seeded.isNotEmpty()) note(IOS_DIAGNOSTIC_NOTE_HEAD + iosBaselineSeedNote(seeded, installedAt))
+      if (redescribed.isNotEmpty()) note(IOS_DIAGNOSTIC_NOTE_HEAD + iosBaselineRedescribedNote(redescribed))
       // A wanted seed that did not happen costs the session's first structural save a full leg, so the
       // refusals are reported too.
       for (refusal in refused.distinct()) note(IOS_DIAGNOSTIC_NOTE_HEAD + refusal)
@@ -3744,6 +3749,9 @@ internal fun iosDeltaRouteFor(
     //  - a removal is answered by its callers: source that still called it would not compile, so every
     //    caller changed, every caller is in a changed file, and the carried set is derived per file, so
     //    the new bodies stop calling it. The old body stays installed and unreachable.
+    // Not [declKeyBareName]: an extension property keeps its receiver tokens, so it is never taken for a carried
+    // name. The source scan names no extension, and a baseline keyed before receivers joined the key would read an
+    // edited `val A.x` as added.
     val uncarried = candidate.added.filterNot { it.substringBefore('(').trim() in carriedAbsent }
     if (uncarried.isNotEmpty()) {
       return IosDeltaRoute.Fallback(
@@ -5614,18 +5622,99 @@ internal fun dropIosPreBuildManifestSnapshot(manifest: File) {
  *
  * A non-positive [installedAtMillis] or a file whose mtime reads as 0 refuses: an unreadable clock is
  * not evidence.
+ *
+ * The answer is diffed key by key against [manifest], so it must be in [manifest]'s `schemaVersion`. A
+ * candidate an earlier HotSwan wrote proves which sources the installed build was compiled from, but
+ * not what this build calls their declarations (schema 5 added a property's receivers to its key), and
+ * the copy kept for an install outlives the upgrade for as long as the image is not relinked. Such a
+ * candidate is answered by this build's manifest of the same sources ([iosInstalledBuildInLiveSchema]),
+ * or refused.
  */
-internal fun iosBaselineSeedSource(manifest: File, installedAtMillis: Long): File? {
+internal fun iosBaselineSeedSource(manifest: File, installedAtMillis: Long): File? =
+  iosBaselineSeedChoice(manifest, installedAtMillis)?.source
+
+/**
+ * [iosBaselineSeedSource]'s answer. [redescribed] is the candidate that proved the installed build when an
+ * earlier HotSwan wrote it and [source] is this build's manifest of the same sources; null otherwise.
+ */
+internal data class IosBaselineSeedChoice(val source: File, val redescribed: File? = null)
+
+/** [iosBaselineSeedSource], saying whether it had to re-describe an earlier HotSwan's candidate. */
+internal fun iosBaselineSeedChoice(manifest: File, installedAtMillis: Long): IosBaselineSeedChoice? {
   if (installedAtMillis <= 0L) return null
-  // 1. The live manifest, when no compile has happened since the install: it then describes the
-  //    installed image exactly.
-  if (manifest.isFile && manifest.lastModified() in 1L..installedAtMillis) return manifest
-  // 2. Else the snapshot, under both bounds; 3. else the copy an earlier seed kept for this install;
-  // 4. else what the Xcode build that installed it linked.
-  return iosPreBuildSnapshotSource(manifest, installedAtMillis)
-    ?: iosInstalledBuildCopy(manifest, installedAtMillis)
-    ?: iosXcodeBuildCapture(manifest, installedAtMillis)
+  val proven = iosInstalledBuildCandidates(manifest, installedAtMillis)
+  val first = proven.firstOrNull() ?: return null
+  // The live manifest is in its own schema; and with none on disk nothing is diffed against the seed.
+  if (first == manifest || !manifest.isFile || !iosSeedSchemaRuleEnabled()) return IosBaselineSeedChoice(first)
+  val schema = iosManifestSchemaOf(manifest)
+  proven.firstOrNull { iosManifestSchemaOf(it) == schema }?.let { return IosBaselineSeedChoice(it) }
+  return iosInstalledBuildInLiveSchema(manifest, first)?.let { IosBaselineSeedChoice(it, redescribed = first) }
 }
+
+/**
+ * `-Dhotswan.test.iosSeedSchemaRule=false` turns [iosBaselineSeedChoice]'s schema rule off: the first candidate
+ * that proves the installed build seeds, whatever schema it is in, as before schema 5.
+ */
+internal fun iosSeedSchemaRuleEnabled(): Boolean = System.getProperty("hotswan.test.iosSeedSchemaRule") != "false"
+
+/** The candidates that prove [manifest]'s installed build, in [iosBaselineSeedSource]'s order. */
+private fun iosInstalledBuildCandidates(manifest: File, installedAtMillis: Long): List<File> = listOfNotNull(
+  // 1. The live manifest, when no compile has happened since the install: it then describes the installed
+  //    image exactly.
+  manifest.takeIf { it.isFile && it.lastModified() in 1L..installedAtMillis },
+  // 2. The snapshot, under both bounds; 3. the copy an earlier seed kept for this install; 4. what the Xcode
+  //    build that installed it linked.
+  iosPreBuildSnapshotSource(manifest, installedAtMillis),
+  iosInstalledBuildCopy(manifest, installedAtMillis),
+  iosXcodeBuildCapture(manifest, installedAtMillis),
+)
+
+/**
+ * A manifest in [liveManifest]'s schema compiled from exactly the sources [proven] was, or `null`.
+ *
+ * [proven] passed the clocks, so its build stamp names the source files, and their digests, the installed
+ * build was compiled from. A manifest of the same module whose stamp names the same files with the same
+ * digests describes the same declarations in this build's keys. Looked for where one can be: the live
+ * manifest (a module this save did not change), the pre-build snapshot (the edited module before the edit)
+ * and the Xcode capture. Both stamps must be complete: a degraded walk dropped declarations, and a seed
+ * from it would read one as added.
+ */
+internal fun iosInstalledBuildInLiveSchema(liveManifest: File, proven: File): File? {
+  val installed = iosCompleteStampOrNull(proven) ?: return null
+  val schema = iosManifestSchemaOf(liveManifest)
+  return sequenceOf(
+    liveManifest,
+    File(liveManifest.parentFile, liveManifest.name + PREBUILD_MANIFEST_SUFFIX),
+    File(liveManifest.parentFile, liveManifest.name + XCODE_BUILD_SUFFIX),
+  ).firstOrNull { candidate ->
+    if (!candidate.isFile || iosManifestSchemaOf(candidate) != schema) return@firstOrNull false
+    val stamp = iosCompleteStampOrNull(candidate) ?: return@firstOrNull false
+    stamp.module == installed.module && stamp.sources.toSet() == installed.sources.toSet()
+  }
+}
+
+private fun iosCompleteStampOrNull(manifest: File): ManifestStamp? =
+  runCatching { manifest.readText() }.getOrNull()
+    ?.let(::parseManifestStamp)
+    ?.takeIf { it.status == MANIFEST_STAMP_STATUS_OK && it.sources.isNotEmpty() }
+
+/**
+ * The `schemaVersion` [manifest] declares, or `null` when it declares none or cannot be read.
+ *
+ * Every writer puts the field first, so the head answers without parsing the whole file, which the seed
+ * would otherwise do for each module on every save that compiled; a head without it falls back to the full
+ * parse ([OpStreamManifestSchema.declaredVersionOf]).
+ */
+internal fun iosManifestSchemaOf(manifest: File): Int? = runCatching {
+  val head = manifest.inputStream().use { String(it.readNBytes(MANIFEST_SCHEMA_HEAD_BYTES), Charsets.UTF_8) }
+  MANIFEST_SCHEMA_HEAD.find(head)?.groupValues?.get(1)?.toIntOrNull()
+    ?: OpStreamManifestSchema.declaredVersionOf(manifest.readText())
+}.getOrNull()
+
+private const val MANIFEST_SCHEMA_HEAD_BYTES: Int = 256
+
+/** The field as the first key of the top-level object, the only place a writer puts it. */
+private val MANIFEST_SCHEMA_HEAD = Regex("""^\s*\{\s*"schemaVersion"\s*:\s*(\d+)""")
 
 /** [iosBaselineSeedSource]'s candidate 2: the pre-build snapshot, under both bounds (see [PREBUILD_MANIFEST_SUFFIX]). */
 private fun iosPreBuildSnapshotSource(manifest: File, installedAtMillis: Long): File? {
@@ -5655,11 +5744,10 @@ internal fun iosBaselineSeedRefusal(manifest: File, installedAtMillis: Long): St
       "installed, so nothing could be proven to predate it. The first structural save therefore pays a " +
       "full reload to build its baseline. Reinstalling the app from Xcode restores the stamp."
   }
-  if (manifest.isFile && manifest.lastModified() in 1L..installedAtMillis) return null
-  // Candidates 3 and 4 admit whatever candidate 2 says, so they are asked first; the reasons below are all
-  // candidate 2's.
-  if (iosInstalledBuildCopy(manifest, installedAtMillis) != null) return null
-  if (iosXcodeBuildCapture(manifest, installedAtMillis) != null) return null
+  // A candidate proved the installed build: the only refusal left is that an earlier HotSwan wrote it.
+  val proven = iosInstalledBuildCandidates(manifest, installedAtMillis)
+  if (proven.isNotEmpty()) return iosSeedSchemaRefusalOrNull(manifest, proven)
+  // None did, so the reasons below are all candidate 2's: candidates 3 and 4 admit whatever it says.
   val snapshot = File(manifest.parentFile, manifest.name + PREBUILD_MANIFEST_SUFFIX)
   if (!snapshot.isFile) {
     return "instant-reload baseline NOT seeded for ${manifest.parentFile?.name}: the live manifest was " +
@@ -5686,6 +5774,20 @@ internal fun iosBaselineSeedRefusal(manifest: File, installedAtMillis: Long): St
       "session's pre-warm replaces it."
   }
   return null
+}
+
+/** [iosBaselineSeedRefusal] once [proven] (non-empty) proved the installed build: [iosBaselineSeedChoice]'s schema rule. */
+private fun iosSeedSchemaRefusalOrNull(manifest: File, proven: List<File>): String? {
+  if (proven.first() == manifest || !manifest.isFile || !iosSeedSchemaRuleEnabled()) return null
+  val schema = iosManifestSchemaOf(manifest)
+  if (proven.any { iosManifestSchemaOf(it) == schema }) return null
+  if (iosInstalledBuildInLiveSchema(manifest, proven.first()) != null) return null
+  return "instant-reload baseline NOT seeded for ${generatedSidecarModuleName(manifest)}: the build this " +
+    "simulator has installed was compiled by an earlier HotSwan, whose instant-reload data (schema " +
+    "v${iosManifestSchemaOf(proven.first()) ?: "unknown"}) names declarations differently from this build's " +
+    "(v${schema ?: "unknown"}), and no data of this build covers the same source files, so the two cannot be " +
+    "compared. The first structural save pays a full reload; rebuilding and reinstalling the app from Xcode " +
+    "ends this."
 }
 
 /**
@@ -5801,14 +5903,20 @@ internal fun iosBaselineSeedNote(modules: List<String>, installedAtMillis: Long)
     "the build this simulator has INSTALLED (its image was linked at $installedAtMillis) — no full reload " +
     "was needed to prepare the fast path"
 
+/** The note for the modules [HotReloadIosTask.seedBaselineFromInstalledBuild] seeded through [iosInstalledBuildInLiveSchema]. */
+internal fun iosBaselineRedescribedNote(modules: List<String>): String =
+  "the installed build's instant-reload data for ${modules.size} module(s) (${modules.joinToString(", ")}) was " +
+    "written by an earlier HotSwan, which names declarations differently, so the baseline was read from this " +
+    "build's data for the same source files and kept for later launches"
+
 /**
  * Key prefix under which a baseline shard records a covered declaration's signature digest
  * ([ReloadableDecl.sigFp]) beside its total fingerprint: `@sig:<declKey>`.
  *
  * The same file, not a sidecar: fingerprint and signature are two halves of one statement, and in one
  * file the temp-then-rename and [withBaselineShardLock] write keep them atomic, and an untrusted shard
- * drops both. Collision-free: a key is `<fqName>(<paramTypes>)` or a bare fq-name, and no Kotlin
- * fq-name begins with `@`. An older shard simply has no such rows ("signature unknown", so refuse once
+ * drops both. Collision-free: a key is `<fqName>(<paramTypes>)` or a fq-name (a property's followed by
+ * its receiver tokens), and no Kotlin fq-name begins with `@`. An older shard simply has no such rows ("signature unknown", so refuse once
  * and re-seed). Readers must split these rows out of the fingerprint map: left in, each would read as a
  * `removed` declaration and block the fast path forever.
  */
@@ -6757,7 +6865,8 @@ internal data class FastReloadGate(
    * users hit most.
    *
    * Told apart by the declKey contract ([isFunctionDeclKey]): a function's key is
-   * `"<fqName>(<paramTypes>)"`, a property's its bare fq-name. A new manifest field would be missing from
+   * `"<fqName>(<paramTypes>)"`, a property's its fq-name and receiver tokens (`a.x^ext:a.R`), never a `)`.
+   * A new manifest field would be missing from
    * every older shard and manifest; the key shape reads the same on old and new artifacts. Already in
    * [offending].
    */
@@ -7050,6 +7159,17 @@ internal fun mixComposition(gate: FastReloadGate): String {
  * relies on too).
  */
 internal fun declKeyToFunKey(declKey: String): Int = declKey.hashCode()
+
+/**
+ * The fq-name a manifest [declKey] declares, without a function's parameter list or a property's receiver
+ * tokens: `a.F(^ext:a.R,kotlin.Int)`, `a.x^ext:a.R` and `a.x` give `a.F`, `a.x` and `a.x`. For the
+ * consumers that match by name the way the compiler matches an absent or promoted declaration
+ * (`IrProperty.fqNameWhenAvailable`), where matching more is the safe direction: a refusal, a larger
+ * unit, a declaration taken as present. Identity comparisons use the whole key, which tells `val A.x`
+ * from `val B.x`. `^` opens every receiver token; a backtick-quoted name containing one is cut there
+ * too, which only widens the match.
+ */
+internal fun declKeyBareName(declKey: String): String = declKey.substringBefore('(').substringBefore('^').trim()
 
 /**
  * Whether the device's `Ok` reply proves the user's edit landed: `null` when it does, otherwise the

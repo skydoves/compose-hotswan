@@ -50,10 +50,8 @@ class InterpreterMinSdkFloorTest {
   @Test
   fun customDebuggableBuildType_floored() {
     // e.g. `buildTypes { create("staging") { isDebuggable = true } }`: covered by the
-    // flag, not just the literal name "debug". Floored although HotSwan does not instrument or
-    // wire it (`shouldWireVariant`): it still carries the runtime when it takes a library's
-    // `debug` variant through `matchingFallbacks`, or with `debugOnly = false`, and D8 then
-    // needs min-api 26.
+    // flag, not just the literal name "debug". HotSwan instruments it and puts the runtime on
+    // its own configuration (`stagingImplementation`), and D8 then needs min-api 26.
     assertTrue(
       InterpreterCompilerGradlePlugin.shouldFloorMinSdk("staging", isDebuggable = true, agnosticLibraryInstrumented = false),
     )

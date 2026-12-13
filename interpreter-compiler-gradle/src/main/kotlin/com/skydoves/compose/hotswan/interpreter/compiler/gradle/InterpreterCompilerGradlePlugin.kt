@@ -83,8 +83,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
           .orElse(true),
       )
       // Instrument debug variants only, default on. When on, the IR rewrite (`isApplicable`), the per-variant
-      // tasks (`wireClassTransform`) and the runtime auto-add are gated to the `debug` build type, so a `release`
-      // build carries no HotSwan code. Beyond size, this keeps out the `HotSwanV2Initializer` startup provider,
+      // tasks (`wireClassTransform`) and the runtime auto-add are gated to the dev build types ([isDevBuildType]), so
+      // a `release` build carries no HotSwan code. Beyond size, this keeps out the `HotSwanV2Initializer` startup provider,
       // whose `installInterpreterBaseline()` would `Class.forName` the R8-renamed `Composer` and crash at
       // launch. `-Photswan.debugOnly=false` instruments every variant.
       it.debugOnly.convention(
@@ -210,24 +210,54 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         }
         recordKmpLibrary(target, if (instrumented) KMP_LIBRARIES_INSTRUMENTED_KEY else KMP_LIBRARIES_PLAIN_KEY, target.path)
       }
-      if (shouldAddAndroidRuntime(needsRuntime, isAndroidModule, alreadyHasInterpreterRuntime(target))) {
-        val runtimeCoords = "$ARTIFACT_GROUP_ID:$ARTIFACT_ID_INTERPRETER_RUNTIME:$VERSION"
-        // With `debugOnly` (default), the runtime and the `HotSwanV2Initializer` startup provider it ships
-        // link into debug builds only: a plain Android module gets it on `debugImplementation`.
-        //
-        // An AGP-KMP module (`com.android.kotlin.multiplatform.library`) has one main Android compilation, which
-        // reads `androidMainImplementation`, so the runtime goes there in either mode. Not the first of a list of
-        // names that exists: another plugin can give such a module an `implementation` or `debugImplementation`
-        // that feeds none of its compilations, and the instrumented `compileAndroidMain` then failed with
-        // "Interpreter.dispatch not found" (#55).
-        //
-        // An AGP-KMP library is built once for every consumer variant, so its `androidMainImplementation` also
-        // reaches the consumer's release build. It gets the runtime only when its `main` is instrumented, in a
-        // build that asked for debug work only ([onlyDebugWorkRequested]); otherwise it is compiled plain. A
-        // release carrying the runtime crashes on the first `Interpreter.dispatch`, because a non-debuggable
-        // process refuses to start the runtime. Applying HotSwan only to the app module does not avoid this:
-        // the app module propagates the plugin here.
-        val debugOnly = extension.debugOnly.get()
+      val runtimeCoords = "$ARTIFACT_GROUP_ID:$ARTIFACT_ID_INTERPRETER_RUNTIME:$VERSION"
+      val debugOnly = extension.debugOnly.get()
+      // With `debugOnly` (default), the runtime and the `HotSwanV2Initializer` startup provider it ships
+      // link into debug builds only: a module with build types gets it on the own configuration of each build type
+      // HotSwan instruments ([devBuildTypeRuntimeConfigurations]), never on `implementation`, which `release` reads.
+      // `debugImplementation` alone left an application's debuggable `debugProd` instrumented without a runtime, and
+      // `compileDebugProdKotlin` failed with "Interpreter.dispatch not found" (#68). A runtime the
+      // module declares itself is honoured per configuration ([runtimeConfigurationsToAdd]).
+      //
+      // An AGP-KMP module (`com.android.kotlin.multiplatform.library`) has one main Android compilation, which
+      // reads `androidMainImplementation`, so the runtime goes there in either mode. Not the first of a list of
+      // names that exists: another plugin can give such a module an `implementation` or `debugImplementation`
+      // that feeds none of its compilations, and the instrumented `compileAndroidMain` then failed with
+      // "Interpreter.dispatch not found" (#55).
+      //
+      // An AGP-KMP library is built once for every consumer variant, so its `androidMainImplementation` also
+      // reaches the consumer's release build. It gets the runtime only when its `main` is instrumented, in a
+      // build that asked for debug work only ([onlyDebugWorkRequested]); otherwise it is compiled plain. A
+      // release carrying the runtime crashes on the first `Interpreter.dispatch`, because a non-debuggable
+      // process refuses to start the runtime. Applying HotSwan only to the app module does not avoid this:
+      // the app module propagates the plugin here.
+      if (needsRuntime && isAndroidModule && debugOnly && !target.plugins.hasPlugin(ANDROID_KMP_LIBRARY_PLUGIN_ID)) {
+        // Not an AGP-KMP library, so `com.android.base` is applied and AGP is loaded.
+        val byBuildType = AndroidVariantWiring.devBuildTypeRuntimeConfigurations(target)
+        val declaring = target.configurations
+          .filter { c -> c.dependencies.any { it.name == ARTIFACT_ID_INTERPRETER_RUNTIME } }
+          .mapTo(HashSet()) { it.name }
+        runtimeConfigurationsToAdd(byBuildType, declaring) { name ->
+          target.configurations.findByName(name)?.hierarchy?.mapTo(HashSet()) { it.name }.orEmpty()
+        }.forEach { target.dependencies.add(it, runtimeCoords) }
+        val missing = byBuildType.filterValues { it == null }.keys
+        if (missing.isNotEmpty()) {
+          target.logger.warn(
+            "[HotSwan v2] could not auto-add `interpreter-runtime` to ${target.path} for build type " +
+              "${missing.joinToString(", ") { "`$it`" }}: neither `<buildType>Implementation` nor " +
+              "`android<BuildType>Implementation` exists. Declare the dependency manually on that build type's " +
+              "configuration, or open an issue with the module's plugin set so we can extend the gate.",
+          )
+        }
+        val minified = AndroidVariantWiring.minifiedDebuggableBuildTypes(target)
+        if (minified.isNotEmpty()) {
+          target.logger.warn(
+            "[HotSwan v2] ${target.path} builds ${minified.joinToString(", ") { "`$it`" }} without HotSwan: it is " +
+              "debuggable but minified (`isMinifyEnabled = true`), and R8 removes the Compose classes HotSwan's " +
+              "runtime looks up, so the app would crash at launch. Set `isMinifyEnabled = false` on it to hot-reload it.",
+          )
+        }
+      } else if (shouldAddAndroidRuntime(needsRuntime, isAndroidModule, alreadyHasInterpreterRuntime(target))) {
         if (debugOnly && target.plugins.hasPlugin(ANDROID_KMP_LIBRARY_PLUGIN_ID) &&
           !instrumentsBuildTypeAgnosticLibraries(target)
         ) {
@@ -238,7 +268,6 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         } else {
           val runtimeConfigCandidates = when {
             target.plugins.hasPlugin(ANDROID_KMP_LIBRARY_PLUGIN_ID) -> listOf("androidMainImplementation")
-            debugOnly -> listOf("debugImplementation", "androidDebugImplementation", "androidMainImplementation")
             else -> listOf("implementation", "androidMainImplementation")
           }
           val runtimeConfig = runtimeConfigCandidates
@@ -2098,21 +2127,40 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
    * also suppresses the auto-add instead of producing a duplicate node.
    */
   private fun alreadyHasInterpreterRuntime(project: Project): Boolean =
-    project.configurations.any { config ->
-      config.dependencies.any { it.name == ARTIFACT_ID_INTERPRETER_RUNTIME }
-    }
+    declaresDependency(project, ARTIFACT_ID_INTERPRETER_RUNTIME)
 
   /** JVM analogue of [alreadyHasInterpreterRuntime] for `:interpreter-runtime-core`. */
   private fun alreadyHasInterpreterRuntimeCore(project: Project): Boolean =
-    project.configurations.any { config ->
-      config.dependencies.any { it.name == ARTIFACT_ID_INTERPRETER_RUNTIME_CORE }
-    }
+    declaresDependency(project, ARTIFACT_ID_INTERPRETER_RUNTIME_CORE)
 
   /** iOS analogue of [alreadyHasInterpreterRuntime] for `:interpreter-runtime-ios`. */
   private fun alreadyHasInterpreterRuntimeIos(project: Project): Boolean =
-    project.configurations.any { config ->
-      config.dependencies.any { it.name == ARTIFACT_ID_INTERPRETER_RUNTIME_IOS }
+    declaresDependency(project, ARTIFACT_ID_INTERPRETER_RUNTIME_IOS)
+
+  /**
+   * Whether a configuration of [project] declares a dependency named [artifactId].
+   *
+   * A resolvable configuration (a classpath) is read without realizing what another plugin added to it lazily:
+   * `configureEach` visits only the dependencies already there. Iterating the set would run those providers now, and
+   * Gradle keeps what they return. AGP-KMP fills a host test's compile classpath that way from the main compilation,
+   * and when this runs (the module's `afterEvaluate`) the Kotlin plugin has not yet linked `androidMain` to
+   * `commonMain`, so the host tests kept none of `commonMain`'s dependencies and failed to compile (#80).
+   * The action stays registered; a dependency added later only sets a flag that has already been read.
+   *
+   * A bucket (`debugImplementation`, `androidMainImplementation`) is read in full, because a version-catalog accessor
+   * is also added lazily and is the module's own declaration.
+   */
+  private fun declaresDependency(project: Project, artifactId: String): Boolean {
+    var declared = false
+    project.configurations.forEach { config ->
+      if (config.isCanBeResolved) {
+        config.dependencies.configureEach { if (it.name == artifactId) declared = true }
+      } else if (config.dependencies.any { it.name == artifactId }) {
+        declared = true
+      }
     }
+    return declared
+  }
 
   /**
    * Plugin id the compiler-side plugin
@@ -5273,10 +5321,10 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
 
     /**
      * Pure scoping decision for the minSdk auto-floor: does a variant with build type [buildTypeName] and debuggable flag
-     * [isDebuggable] receive the floor? In an application module wider than [shouldWireVariant] on purpose: it answers
-     * whether the variant may carry the runtime, and a debuggable `staging` does when it takes a library's `debug`
-     * variant through `matchingFallbacks`, as does every variant with `debugOnly = false`. In a library module equal to
-     * it: only `debug`, where the library's own runtime lands.
+     * [isDebuggable] receive the floor? It answers whether the variant may carry the runtime. In an application module
+     * every debuggable build type: those [shouldWireVariant] admits, each with the runtime on its own configuration, and a
+     * minified one or a `release` made debuggable, which HotSwan does not instrument but which keep the floor they always
+     * had. In a library module equal to it: only `debug`, where the library's own runtime lands.
      *
      * @param buildTypeName the variant's build type, or `null` for an AGP-KMP Android library variant (no build types),
      *   floored exactly when it is instrumented in this build ([agnosticLibraryInstrumented]), because that one variant
@@ -5306,19 +5354,80 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
     internal fun shouldWireVariant(
       buildTypeName: String?,
       isDebuggable: Boolean?,
+      isMinified: Boolean?,
       agnosticLibraryInstrumented: Boolean,
     ): Boolean =
-      if (buildTypeName == null) agnosticLibraryInstrumented else isDevBuildType(buildTypeName, isDebuggable)
+      if (buildTypeName == null) agnosticLibraryInstrumented else isDevBuildType(buildTypeName, isDebuggable, isMinified)
 
     /**
      * **Whether HotSwan applies to an Android build type** with `debugOnly`: its compilation is instrumented
-     * (`isApplicable`) and its variant wired ([shouldWireVariant]). Only `debug`, and not when the consumer made it
-     * non-debuggable ([isDebuggable] is `null` in a library module, see [shouldFloorMinSdk]). It matches where the app's
-     * own runtime lands, `debugImplementation`: a custom type such as `staging` has no runtime of its own, and wiring it
-     * by its `debuggable` flag broke its build.
+     * (`isApplicable`), its variant wired ([shouldWireVariant]) and the runtime added to its own configuration
+     * ([devBuildTypeRuntimeConfigurations]). [isDebuggable] and [isMinified] are the build type's flags in an
+     * application module and `null` in a library module (see [shouldFloorMinSdk]).
+     *  - `debug`, unless made non-debuggable.
+     *  - In an application module, every other debuggable build type that is not minified: a `staging` copied from
+     *    `debug`, a `debugProd` made debuggable on its own (#68). A minified one, such as a `qa` copied
+     *    from `release`, crashed at launch: R8 removes the Compose classes the runtime looks up by name
+     *    ([minifiedDebuggableBuildTypes] reports it). A library module keeps `debug` only, which a custom app build
+     *    type takes through `matchingFallbacks`.
+     *  - Never `release`, even made debuggable: it is the build that ships.
      */
-    internal fun isDevBuildType(buildTypeName: String, isDebuggable: Boolean?): Boolean =
-      buildTypeName == "debug" && isDebuggable != false
+    internal fun isDevBuildType(buildTypeName: String, isDebuggable: Boolean?, isMinified: Boolean?): Boolean =
+      when (buildTypeName) {
+        "release" -> false
+        "debug" -> isDebuggable != false
+        else -> isDebuggable == true && isMinified != true
+      }
+
+    /**
+     * The application's debuggable build types [isDevBuildType] leaves out because they are minified, for the warning
+     * that names them. `debug` and `release` are decided by name, so they are never listed.
+     */
+    internal fun minifiedDebuggableBuildTypes(
+      buildTypeNames: Collection<String>,
+      isDebuggableOf: (String) -> Boolean?,
+      isMinifiedOf: (String) -> Boolean?,
+    ): List<String> =
+      buildTypeNames.sorted().filter {
+        it != "release" && isDebuggableOf(it) == true && isMinifiedOf(it) == true &&
+          !isDevBuildType(it, isDebuggableOf(it), isMinifiedOf(it))
+      }
+
+    /**
+     * **Where the runtime goes with `debugOnly`** in a module with AGP build types: the own configuration of each build
+     * type HotSwan instruments ([isDevBuildType], given [buildTypeNames], [isDebuggableOf] and [isMinifiedOf] as
+     * [compilationBuildTypeVerdict] reads them), `<buildType>Implementation`, else a KMP `androidTarget()`'s
+     * `android<BuildType>Implementation`, whichever [exists]. `null` for a build type with neither. Never
+     * `implementation`, which `release` reads too.
+     */
+    internal fun devBuildTypeRuntimeConfigurations(
+      buildTypeNames: Collection<String>,
+      isDebuggableOf: (String) -> Boolean?,
+      isMinifiedOf: (String) -> Boolean?,
+      exists: (String) -> Boolean,
+    ): Map<String, String?> =
+      buildTypeNames.sorted().filter { isDevBuildType(it, isDebuggableOf(it), isMinifiedOf(it)) }.associateWith { buildType ->
+        val cap = buildType.replaceFirstChar { it.uppercase() }
+        listOf("${buildType}Implementation", "android${cap}Implementation").firstOrNull(exists)
+      }
+
+    /**
+     * The [runtimeConfigurations] ([devBuildTypeRuntimeConfigurations]) the runtime is added to, given the
+     * configurations that declare it themselves ([declaringConfigurations]) and what each configuration extends from
+     * ([hierarchyOf], itself included). Decided per configuration: one skipped all of them, so a module declaring it on
+     * `debugImplementation` left `debugProd`, which does not read that configuration, instrumented without the runtime
+     * (#68). Declared on `implementation`, or on what it extends from, it reaches every variant, so
+     * nothing is added.
+     */
+    internal fun runtimeConfigurationsToAdd(
+      runtimeConfigurations: Map<String, String?>,
+      declaringConfigurations: Set<String>,
+      hierarchyOf: (String) -> Set<String>,
+    ): List<String> {
+      fun declared(configuration: String) = (hierarchyOf(configuration) + configuration).any { it in declaringConfigurations }
+      if (declared("implementation")) return emptyList()
+      return runtimeConfigurations.values.filterNotNull().distinct().filterNot { declared(it) }
+    }
 
     /**
      * The build type of the Android compilation [compilationName] (case kept): the longest of [buildTypeNames] it equals
@@ -5332,14 +5441,17 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
 
     /**
      * [isDevBuildType] for the Android compilation [compilationName], given the module's [buildTypeNames] and each one's
-     * `debuggable` flag ([isDebuggableOf]), or `null` when its build type cannot be resolved. `isApplicable` asks this
-     * through [AndroidVariantWiring.compilationBuildTypeVerdict], which reads the flag the way the wiring does.
+     * `debuggable` and minify flags ([isDebuggableOf], [isMinifiedOf]), or `null` when its build type cannot be resolved.
+     * `isApplicable` asks this through [AndroidVariantWiring.compilationBuildTypeVerdict], which reads the flags the way
+     * the wiring does.
      */
     internal fun compilationBuildTypeVerdict(
       compilationName: String,
       buildTypeNames: Collection<String>,
       isDebuggableOf: (String) -> Boolean?,
-    ): Boolean? = buildTypeOfCompilation(compilationName, buildTypeNames)?.let { isDevBuildType(it, isDebuggableOf(it)) }
+      isMinifiedOf: (String) -> Boolean?,
+    ): Boolean? =
+      buildTypeOfCompilation(compilationName, buildTypeNames)?.let { isDevBuildType(it, isDebuggableOf(it), isMinifiedOf(it)) }
 
     /**
      * The published version, generated from the root `gradle.properties` `VERSION_NAME` at build time (see

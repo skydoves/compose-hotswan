@@ -330,7 +330,10 @@ class OpStreamManifestEmissionTest {
   @Test
   fun schemaV2_roundTrips_reloadableDeclsPresent_composablesUnchanged() {
     val text = manifestFor("v2-roundtrip", gateFixture)
-    assertTrue("schemaVersion must be 4", text.contains("\"schemaVersion\": 4"))
+    assertTrue(
+      "schemaVersion must be the writer's",
+      text.contains("\"schemaVersion\": ${OpStreamManifestWriter.SCHEMA_VERSION}"),
+    )
     assertTrue("reloadableDecls array must be present", text.contains("\"reloadableDecls\": ["))
     // composables[] is still populated (Home/Leaf are converted) and keyed by funKey.
     val homeFunKey = "demo.Home()".hashCode()
@@ -557,9 +560,10 @@ class OpStreamManifestEmissionTest {
   }
 
   @Test
-  fun schemaVersionIsFour_andCoveredRowsCarrySigFp() {
-    val text = manifestFor("v4-roundtrip", gateFixture)
-    assertTrue("schemaVersion must be 4\n$text", text.contains("\"schemaVersion\": 4"))
+  fun schemaVersionIsFive_andCoveredRowsCarrySigFp() {
+    val text = manifestFor("v5-roundtrip", gateFixture)
+    // 5 since a property's key carries its receivers (#82): a reader must be able to tell a v4 baseline apart.
+    assertTrue("schemaVersion must be 5\n$text", text.contains("\"schemaVersion\": 5"))
     assertTrue("a covered row must render sigFp\n$text", text.contains("\"covered\": true, \"sigFp\": \""))
     // Asserts what the rule means (an uncovered row carries no `sigFp`) rather than anchoring on the row's
     // closing brace, so an additive optional field such as `source` does not fail it, while dropping

@@ -33,6 +33,9 @@ package com.skydoves.compose.hotswan.interpreter.compiler.gradle
  *
  * An absent or unparseable version is not refused either: it proves nothing about a newer writer, and the
  * callers' structural guards (a missing build stamp, an empty source list) already decline such a file.
+ *
+ * Reading one manifest is not comparing two. A baseline diffed key by key against the live manifest must be in the
+ * live manifest's schema, older or not: [iosBaselineSeedSource] holds that line for the installed build's copies.
  */
 internal object OpStreamManifestSchema {
 
@@ -41,7 +44,7 @@ internal object OpStreamManifestSchema {
    * `internal` to the compiler-plugin build, so there is no shared constant). Raise this together with the
    * writer's, or every build starts refusing the manifests it just produced.
    */
-  const val SCHEMA_VERSION: Int = 4
+  const val SCHEMA_VERSION: Int = 5
 
   private const val SCHEMA_KEY = "schemaVersion"
 

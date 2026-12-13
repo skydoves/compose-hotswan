@@ -72,7 +72,7 @@ class InterpreterDebugOnlyTest {
   fun releaseVariant_notInstrumented() {
     assertFalse(
       "a non-debuggable `release` application variant must be skipped by the debug-gate",
-      InterpreterCompilerGradlePlugin.shouldWireVariant("release", isDebuggable = false, agnosticLibraryInstrumented = false),
+      InterpreterCompilerGradlePlugin.shouldWireVariant("release", isDebuggable = false, isMinified = false, agnosticLibraryInstrumented = false),
     )
   }
 
@@ -80,7 +80,7 @@ class InterpreterDebugOnlyTest {
   fun debugVariant_instrumented() {
     assertTrue(
       "a debuggable `debug` application variant must pass the debug-gate",
-      InterpreterCompilerGradlePlugin.shouldWireVariant("debug", isDebuggable = true, agnosticLibraryInstrumented = false),
+      InterpreterCompilerGradlePlugin.shouldWireVariant("debug", isDebuggable = true, isMinified = false, agnosticLibraryInstrumented = false),
     )
   }
 
@@ -90,26 +90,33 @@ class InterpreterDebugOnlyTest {
     // instrumented one crashes a release build at launch on its first dispatch. The build decides:
     // debug work only, or plain.
     assertTrue(
-      InterpreterCompilerGradlePlugin.shouldWireVariant(buildTypeName = null, isDebuggable = null, agnosticLibraryInstrumented = true),
+      InterpreterCompilerGradlePlugin.shouldWireVariant(buildTypeName = null, isDebuggable = null, isMinified = null, agnosticLibraryInstrumented = true),
     )
     assertFalse(
-      InterpreterCompilerGradlePlugin.shouldWireVariant(buildTypeName = null, isDebuggable = null, agnosticLibraryInstrumented = false),
+      InterpreterCompilerGradlePlugin.shouldWireVariant(buildTypeName = null, isDebuggable = null, isMinified = null, agnosticLibraryInstrumented = false),
     )
   }
 
   @Test
   fun debugGateStaysInsideMinSdkFloor() {
-    // Every variant the debug-gate wires is floored; the floor is wider on purpose. A debuggable
-    // `staging` is floored but not wired: HotSwan does not instrument it (no runtime of its own),
-    // yet it can carry the runtime through a library's `debug` variant (`matchingFallbacks`).
-    val corners = listOf("release" to false, "debug" to true, "staging" to true, "benchmark" to false)
+    // Every variant the debug-gate wires is floored. Every debuggable application build type is wired
+    // (issue #68: `debugProd` and `billing` made debuggable on their own, `staging` copied from
+    // `debug`), with the runtime on its own configuration.
+    val corners = listOf(
+      "release" to false,
+      "debug" to true,
+      "staging" to true,
+      "debugProd" to true,
+      "billing" to true,
+      "benchmark" to false,
+    )
     val wired = corners.map { (name, debuggable) ->
-      InterpreterCompilerGradlePlugin.shouldWireVariant(name, isDebuggable = debuggable, agnosticLibraryInstrumented = false)
+      InterpreterCompilerGradlePlugin.shouldWireVariant(name, isDebuggable = debuggable, isMinified = false, agnosticLibraryInstrumented = false)
     }
     val floored = corners.map { (name, debuggable) ->
       InterpreterCompilerGradlePlugin.shouldFloorMinSdk(name, isDebuggable = debuggable, agnosticLibraryInstrumented = false)
     }
-    assertEquals(listOf(false, true, false, false), wired)
-    assertEquals(listOf(false, true, true, false), floored)
+    assertEquals(listOf(false, true, true, true, true, false), wired)
+    assertEquals(listOf(false, true, true, true, true, false), floored)
   }
 }

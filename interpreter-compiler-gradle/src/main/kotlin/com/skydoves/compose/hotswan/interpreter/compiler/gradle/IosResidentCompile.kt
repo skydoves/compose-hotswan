@@ -218,9 +218,9 @@ internal object IosResidentCompile {
     val unit = unitFiles(dirty, refresh, absent, baseRows, recorded)
     // Only a declaring file the installed build did not compile is left outside, and the unit cannot compile that one.
     val absentNames = absent.toHashSet()
-    baseRows.firstOrNull { it.source !in unit && it.key.substringBefore('(') in absentNames }?.let { row ->
+    baseRows.firstOrNull { it.source !in unit && declKeyBareName(it.key) in absentNames }?.let { row ->
       return Outcome.Refused(
-        "${row.key.substringBefore('(')} is also declared in ${row.source?.let { File(it).name } ?: "a file the manifest does not name"}, " +
+        "${declKeyBareName(row.key)} is also declared in ${row.source?.let { File(it).name } ?: "a file the manifest does not name"}, " +
           "which the installed build did not compile, so what a module compile promotes there is unknown",
       )
     }
@@ -517,7 +517,7 @@ internal object IosResidentCompile {
     recorded: Set<String>,
   ): List<String> {
     val names = absent.toHashSet()
-    val owners = baseRows.filter { it.key.substringBefore('(') in names }.mapNotNull { it.source }.filter { it in recorded }
+    val owners = baseRows.filter { declKeyBareName(it.key) in names }.mapNotNull { it.source }.filter { it in recorded }
     return (dirty + refresh + owners).distinct()
   }
 

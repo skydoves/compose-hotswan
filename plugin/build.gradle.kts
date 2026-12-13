@@ -35,7 +35,7 @@ repositories {
 
 dependencies {
   compileOnly(libs.kotlinx.coroutines.core)
-  implementation("org.ow2.asm:asm:9.7.1")
+  implementation(libs.asm)
   implementation("com.android.tools.smali:smali-dexlib2:3.0.3")
 
   testImplementation("junit:junit:4.13.2")

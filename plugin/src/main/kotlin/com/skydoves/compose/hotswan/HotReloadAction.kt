@@ -76,7 +76,7 @@ class HotReloadAction : AnAction(), com.intellij.openapi.project.DumbAware {
       return
     }
     val module = settings.v2GradleModulePath.trim().ifEmpty {
-      activeFilePath?.let { service.hotReloadModuleGradlePathForFile(it) }
+      activeFilePath?.let { service.settledAndroidModuleForManualReload(it) }
     }
     // Desktop KMP: `hotswanReloadJvmMain` lives on the file's own `jvm()` module (e.g. `:app:shared`), not
     // the Android-redirected `module` above, so a simultaneous Android+Desktop reload routes each leg to

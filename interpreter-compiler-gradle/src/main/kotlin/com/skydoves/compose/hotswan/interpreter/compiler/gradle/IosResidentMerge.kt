@@ -185,9 +185,9 @@ internal object IosResidentMerge {
     return "${getter.groupValues[1]}.${getter.groupValues[2]}"
   }
 
-  /** The declared name a key ends in: `a.b.Foo(kotlin.Int)` and `a.b.<get-Foo>()` both name `Foo`. */
+  /** The declared name a key ends in: `a.b.Foo(kotlin.Int)`, `a.b.<get-Foo>()` and `a.b.Foo^ext:a.b.R` all name `Foo`. */
   internal fun simpleNameOf(key: String): String =
-    key.substringBefore('(').substringAfterLast('.').removeSurrounding("<get-", ">")
+    declKeyBareName(key).substringAfterLast('.').removeSurrounding("<get-", ">")
 
   /**
    * Whether every top-level declaration named [name] in [text] is `private`, read off the declaration heads; `false`

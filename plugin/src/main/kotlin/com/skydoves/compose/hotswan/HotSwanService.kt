@@ -1953,6 +1953,9 @@ class HotSwanService(private val project: Project) : Disposable {
       }
     }
 
+    // `:app` exists and applies HotSwan, so it is the app even though its AGP apply is not visible here (a convention
+    // plugin, #69): "not found" would be false, and would ask the user to set this path to the `:app` it is.
+    if (appBuildFile != null && buildFileAppliesHotSwan(appBuildFile)) return modulePath
     logError("':app' module not found. Set the App Module Path in Settings → Tools → Compose HotSwan (e.g. :app:androidApp for KMP projects).")
     return modulePath
   }
@@ -2015,13 +2018,7 @@ class HotSwanService(private val project: Project) : Disposable {
 
     val manifest = File(basePath, "$moduleDir/src/main/AndroidManifest.xml")
     if (manifest.exists()) {
-      val content = manifest.readText()
-      Regex("""android:name="([^"]+)"[^>]*>[\s\S]*?MAIN[\s\S]*?LAUNCHER""").find(content)?.let {
-        activityName = it.groupValues[1]
-        if (activityName.startsWith(".") && packageName.isNotEmpty()) {
-          activityName = packageName + activityName
-        }
-      }
+      activityName = launcherActivityIn(manifest.readText(), packageName).orEmpty()
     }
 
     return if (packageName.isNotEmpty()) packageName to activityName else null

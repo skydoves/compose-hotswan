@@ -217,6 +217,17 @@ class IosResidentMergeTest {
     assertFalse("no head found reads as visible", IosResidentMerge.declaredPrivateOnly("val Y = 1\n", "X"))
   }
 
+  @Test fun `an added extension property is named by its own name, never by its receiver's`() {
+    // Its key is `p.module^ext:p.BModule` (issue #82); the receiver's simple name must not stand in for `module`.
+    assertEquals("module", IosResidentMerge.simpleNameOf("org.koin.ksp.generated.module^ext:com.example.a.di.AModule"))
+    val unit = manifest("<u>", listOf(b to "fb2"), emptyList(), listOf(row("p.B1()", b), row("p.module^ext:p.BModule", b)))
+    val visible = "package p\n\nval p.BModule.module: Int get() = 1\n"
+    val clash = manifest("<app>", listOf(a to "fa", b to "fb", c to "fc"), emptyList(), listOf(row("p.A1()", a), row("p.B1()", b), row("p.module", c)))
+    assertTrue(refusal(IosResidentMerge.manifest(clash, unit, setOf(b)) { visible }).contains("module is new in B.kt"))
+    val receiverElsewhere = manifest("<app>", listOf(a to "fa", b to "fb", c to "fc"), emptyList(), listOf(row("p.A1()", a), row("p.B1()", b), row("p.BModule", c)))
+    ok(IosResidentMerge.manifest(receiverElsewhere, unit, setOf(b)) { visible })
+  }
+
   private fun adapterCensus(vararg records: Triple<String, String, String>, adapted: Int = 1, candidates: Int = adapted + records.size): String =
     ExclusionText.renderAdapter(
       2,

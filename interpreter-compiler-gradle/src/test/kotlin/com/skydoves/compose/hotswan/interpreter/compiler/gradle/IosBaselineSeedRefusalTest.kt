@@ -89,9 +89,11 @@ class IosBaselineSeedRefusalTest {
    * So the property is driven over every combination of the inputs the admission distinguishes: the
    * install clock (absent, zero, negative, before, after), the live manifest (absent, older, newer),
    * the snapshot (absent, older, newer), the stamp (absent, unparseable, before, after), the installed-
-   * build copy (absent, stamped for this install, stamped for another, unstamped) and the Xcode build's
-   * capture (absent, before the install, after it, unstamped). Any future branch is reachable by some
-   * cell of that grid unless it keys on something outside these inputs, which is itself worth failing on.
+   * build copy (absent, stamped for this install, stamped for another, unstamped), the Xcode build's
+   * capture (absent, before the install, after it, unstamped) and the schema the files are written in (one
+   * schema; the candidates in an earlier one than the live manifest over other sources; over the same
+   * sources). Any future branch is reachable by some cell of that grid unless it keys on something outside
+   * these inputs, which is itself worth failing on.
    */
   @Test
   fun `source == null if and only if refusal != null, over the whole generated state space`() {
@@ -101,25 +103,39 @@ class IosBaselineSeedRefusalTest {
     val stamps = listOf<String?>(null, "not-a-number", "1000000", "5000000")
     val copies = listOf<String?>(null, "this-install", "another-install", "unstamped")
     val xcodeCaptures = listOf<String?>(null, "before-install", "after-install", "unstamped")
+    val schemas = listOf("one", "earlier-other-sources", "earlier-same-sources")
+    val src = ManifestStampTestSupport.sourceFile(tmp.newFolder(), text = "package app\n")
+    fun content(schema: String, live: Boolean): String = when (schema) {
+      "one" -> "{}"
+      else -> {
+        val build = ManifestStampTestSupport.stampJson(
+          listOf(src),
+          fpOf = { if (live || schema == "earlier-same-sources") EmittedClassFingerprint.hash(it.readBytes()) else "other" },
+        )
+        """{"schemaVersion": ${if (live) 5 else 4}, "build": $build}"""
+      }
+    }
     var cells = 0
     var admitted = 0
+    var schemaRefused = 0
+    var redescribed = 0
     for (installedAt in installedAts) {
       for (live in liveMtimes) {
         for (snap in snapMtimes) {
           for (stamp in stamps) {
-            for (copy in copies) for (xcode in xcodeCaptures) {
+            for (copy in copies) for (xcode in xcodeCaptures) for (schema in schemas) {
               val dir = tmp.newFolder()
               val manifest = File(dir, "op-stream-manifest.json")
               if (live != null) {
                 manifest.apply {
-                  writeText("{}")
+                  writeText(content(schema, live = true))
                   setLastModified(live)
                 }
               }
               if (snap != null) {
                 File(dir, manifest.name + PREBUILD_MANIFEST_SUFFIX)
                   .apply {
-                    writeText("{}")
+                    writeText(content(schema, live = false))
                     setLastModified(snap)
                   }
               }
@@ -127,7 +143,7 @@ class IosBaselineSeedRefusalTest {
                 File(dir, manifest.name + PREBUILD_MANIFEST_SUFFIX + PREBUILD_STAMP_SUFFIX).writeText(stamp)
               }
               if (copy != null) {
-                File(dir, manifest.name + INSTALLED_BUILD_SUFFIX).writeText("{}")
+                File(dir, manifest.name + INSTALLED_BUILD_SUFFIX).writeText(content(schema, live = false))
                 val copyStamp = when (copy) {
                   "this-install" -> installedAt.toString()
                   "another-install" -> (installedAt + 7).toString()
@@ -138,7 +154,7 @@ class IosBaselineSeedRefusalTest {
                 }
               }
               if (xcode != null) {
-                File(dir, manifest.name + XCODE_BUILD_SUFFIX).writeText("{}")
+                File(dir, manifest.name + XCODE_BUILD_SUFFIX).writeText(content(schema, live = false))
                 val captured = when (xcode) {
                   "before-install" -> (installedAt - 5).toString()
                   "after-install" -> (installedAt + 5).toString()
@@ -149,13 +165,16 @@ class IosBaselineSeedRefusalTest {
               val source = iosBaselineSeedSource(manifest, installedAt)
               val refusal = iosBaselineSeedRefusal(manifest, installedAt)
               assertEquals(
-                "disagreement at installedAt=$installedAt live=$live snap=$snap stamp=$stamp copy=$copy xcode=$xcode — " +
+                "disagreement at installedAt=$installedAt live=$live snap=$snap stamp=$stamp copy=$copy xcode=$xcode " +
+                  "schema=$schema — " +
                   "one of the two grew a condition the other did not. source=$source refusal=$refusal",
                 source == null,
                 refusal != null,
               )
               cells++
               if (source != null) admitted++
+              if (refusal?.contains("earlier HotSwan") == true) schemaRefused++
+              if (iosBaselineSeedChoice(manifest, installedAt)?.redescribed != null) redescribed++
             }
           }
         }
@@ -163,11 +182,13 @@ class IosBaselineSeedRefusalTest {
     }
     // Coverage of the checker itself: a grid that admitted nothing would satisfy the property vacuously
     // by refusing everywhere, and a grid that admitted everything would never exercise a refusal.
-    // 3 install clocks x 3 live mtimes x 3 snapshot mtimes x 4 stamps x 4 installed-build copies x 4 Xcode captures.
-    // Pinned so shrinking any axis is a visible change rather than a quietly smaller grid.
-    assertEquals("the grid must be the size it was written to be", 3 * 3 * 3 * 4 * 4 * 4, cells)
+    // 3 install clocks x 3 live mtimes x 3 snapshot mtimes x 4 stamps x 4 installed-build copies x 4 Xcode captures
+    // x 3 schemas. Pinned so shrinking any axis is a visible change rather than a quietly smaller grid.
+    assertEquals("the grid must be the size it was written to be", 3 * 3 * 3 * 4 * 4 * 4 * 3, cells)
     assertTrue("the grid must contain ADMITTED cells, or the property is vacuous", admitted > 0)
     assertTrue("…and REFUSED cells", admitted < cells)
+    assertTrue("…and cells refused for the schema alone", schemaRefused > 0)
+    assertTrue("…and cells answered by a re-description", redescribed > 0)
   }
 
   private fun installedCopy(manifest: File, stamp: Long?) {

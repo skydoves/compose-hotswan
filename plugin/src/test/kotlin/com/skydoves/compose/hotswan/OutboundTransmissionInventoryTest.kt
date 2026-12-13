@@ -109,8 +109,11 @@ class OutboundTransmissionInventoryTest {
     assertEquals(
       "the set of hosts named in plugin sources changed. `127.0.0.1` is loopback and leaves nothing; " +
         "`hotswan.dev` is only a browse target (documentation links); `localhost` is loopback too and is " +
-        "only compared against the Origin of a request the HTTP bridge received, never dialled. Found: $hosts",
-      listOf("127.0.0.1", "hotswan.dev", "localhost"),
+        "only compared against the Origin of a request the HTTP bridge received, never dialled; " +
+        "`schemas.android.com` (the Android XML namespace) and `apache.org` (the XML parser's DOCTYPE-refusal " +
+        "feature name) are identifiers the manifest reader ([launcherActivityIn]) passes to the parser, never " +
+        "dialled. Found: $hosts",
+      listOf("127.0.0.1", "apache.org", "hotswan.dev", "localhost", "schemas.android.com"),
       hosts.toList(),
     )
   }

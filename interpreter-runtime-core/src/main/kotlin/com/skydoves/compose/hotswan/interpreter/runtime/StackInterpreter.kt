@@ -2722,7 +2722,7 @@ internal class StackInterpreter(
    * so the developer sees the missing method; with `hotswan.v2.ignoreUnknownArt=true`
    * (`-PhotswanV2IgnoreUnknownArt=true`) it is logged and the return type's default is returned.
    * See [ArtBridgePolicy]. Other failures (visibility, a crash in the body) propagate, except a
-   * missing class for a registered, DEX-absent owner (see below).
+   * missing class for a registered owner that has no ART class (see below).
    */
   private fun invokeArtOrIgnoreUnknown(
     opcode: Int,
@@ -2750,21 +2750,30 @@ internal class StackInterpreter(
   } catch (e: Throwable) {
     // A brand-new, DEX-absent class whose sibling lacks a method routed to ART (a synthetic
     // accessor, for example) has no ART class at all, so the failure is `ClassNotFoundException` /
-    // `NoClassDefFoundError`, not `NoSuchMethodError`. Soft-degrade like above, but only for such a
-    // registered owner; a missing real dependency is rethrown.
-    val ownerIsRegisteredDexAbsent =
-      (e is ClassNotFoundException || e is NoClassDefFoundError) &&
-        classTable.findInterpretedClass(owner) != null
-    if (ownerIsRegisteredDexAbsent) {
+    // `NoClassDefFoundError`, not `NoSuchMethodError`. Soft-degrade like above, but only when ART
+    // really has no such owner. Being registered is not that: every baseline class is registered.
+    // For an owner ART has loaded, the missing class comes from the call itself (its body or a
+    // library it runs), so it propagates as it would without HotSwan (issue #69).
+    if ((e is ClassNotFoundException || e is NoClassDefFoundError) && isRegisteredDexAbsent(owner)) {
       HotLog.w(
         "HotSwanV2",
-        "soft-degrade: registered DEX-absent owner $owner.$name$desc " +
-          "(${e.javaClass.simpleName}) — pushing type-default for return ($returnDesc)",
+        "soft-degrade: owner $owner is not in the DEX, so $name$desc cannot run on ART " +
+          "($e${e.cause?.let { ", caused by $it" } ?: ""}); pushing type-default for return ($returnDesc)",
       )
       ArtBridgePolicy.defaultForReturnDescriptor(returnDesc)
     } else {
       throw e
     }
+  }
+
+  /**
+   * Whether [owner] is a registered class with no ART twin, probed and recorded in
+   * [InterpretedClass.absentFromArt] the way `NEW` does.
+   */
+  private fun isRegisteredDexAbsent(owner: String): Boolean {
+    val ic = classTable.findInterpretedClass(owner) ?: return false
+    return ic.absentFromArt
+      ?: runCatching { artBridge.loadArtClass(owner) }.isFailure.also { ic.absentFromArt = it }
   }
 
   /**

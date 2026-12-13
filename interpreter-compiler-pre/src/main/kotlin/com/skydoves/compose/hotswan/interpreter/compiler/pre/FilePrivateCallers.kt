@@ -21,7 +21,6 @@ import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
-import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithName
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithVisibility
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrPackageFragment
@@ -91,7 +90,7 @@ internal object FilePrivateCallers {
   private fun rowKeyOf(decl: IrDeclaration): String? = when (decl) {
     is IrSimpleFunction -> OpStreamProducer.stableKey(decl)
     is IrClass -> decl.fqNameWhenAvailable?.asString()
-    else -> (decl as? IrDeclarationWithName)?.fqNameWhenAvailable?.asString()
+    else -> opaqueRowKeyOf(decl)
   }
 
   /** One class being walked: whether its direct member composables get rows, and how deep it is nested. */

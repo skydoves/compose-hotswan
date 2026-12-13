@@ -21,6 +21,12 @@
   compiler's array access (`correctElementType`). HotSwan wraps each composable call in `key(...)`, and
   the wrapper took the bare type parameter `T` of `key` as its type instead of the type of the call it
   wraps, so the array access saw no array. The wrapper now has the type of the wrapped call.
+- **An anonymous object that a library calls back no longer crashes calling a local function.**
+  With an `object : TimerTask() { … }` or an SDK listener whose method calls a local function of the
+  enclosing method, the app crashed with `NoSuchMethodError: … access$load$deliver …` when the
+  library invoked it. The class kept in the APK for such an object called an accessor only the
+  interpreter's copy of its owner declares. The owner class now carries a stub for each, which runs
+  the interpreted method, so editing the local function also hot-reloads.
 - **A product flavor with "test" in its name builds again.** With a flavor such as `latest`,
   `assembleLatestDebug` failed with "Task with name 'extractLatestDebugInterpClasses' not found":
   HotSwan took `latestDebug` for a test compilation and left it out, while still wiring the variant.

@@ -222,13 +222,20 @@ class IosSimulatorReloadGateTest {
     // 3. Every qualified line this plugin can request must have a publish step that produces it.
     //    A map entry without a workflow step points those consumers at a 404, which
     //    [iosRuntimeVersionFor]'s own contract calls strictly worse than staying inert.
-    val workflow = File(repoRoot, ".github/workflows/publish.yml").readText()
-    for (line in IOS_RUNTIME_QUALIFIED_KOTLIN_LINES.keys) {
-      assertTrue(
-        "IOS_RUNTIME_QUALIFIED_KOTLIN_LINES offers Kotlin $line, but .github/workflows/publish.yml has " +
-          "no `-PhotswanIosKotlinVersion=$line.` step to publish it",
-        workflow.contains("-PhotswanIosKotlinVersion=$line."),
-      )
+    //    The public repository has no workflows directory, because it publishes nothing, so a fresh clone
+    //    skips this check and says so. A workflows directory without publish.yml still fails.
+    val workflows = File(repoRoot, ".github/workflows")
+    if (workflows.isDirectory) {
+      val workflow = File(workflows, "publish.yml").readText()
+      for (line in IOS_RUNTIME_QUALIFIED_KOTLIN_LINES.keys) {
+        assertTrue(
+          "IOS_RUNTIME_QUALIFIED_KOTLIN_LINES offers Kotlin $line, but .github/workflows/publish.yml has " +
+            "no `-PhotswanIosKotlinVersion=$line.` step to publish it",
+          workflow.contains("-PhotswanIosKotlinVersion=$line."),
+        )
+      }
+    } else {
+      println("IosSimulatorReloadGateTest: check 3 skipped, $workflows does not exist (this tree publishes nothing)")
     }
 
     // 4. ...and the local publish must cover exactly that same set.

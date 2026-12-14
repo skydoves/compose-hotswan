@@ -131,7 +131,9 @@ internal object InterpreterLambda {
 
   /**
    * Kill switch for the interface `default` method route, on by default. Off means every `default`
-   * call on an interpreted lambda is dispatched into the lambda body with the wrong argument count.
+   * call on an interpreted lambda is dispatched into the lambda body with the wrong argument count,
+   * and a `default` an interpreted object inherits answers its return type's default value instead
+   * of running (`StackInterpreter.tryArtInheritedDefault`).
    *
    * `adb shell setprop debug.hotswan.lambdaDefaults false` on a device (relaunch the app; Android
    * system properties are read once), `-Dhotswan.lambdaDefaults=false` elsewhere. The Android

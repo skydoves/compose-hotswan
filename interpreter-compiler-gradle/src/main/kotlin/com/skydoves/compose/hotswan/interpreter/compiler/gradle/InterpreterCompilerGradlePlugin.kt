@@ -33,6 +33,7 @@ import org.jetbrains.kotlin.gradle.plugin.getKotlinPluginVersion
 import org.jetbrains.kotlin.gradle.plugin.mpp.Framework
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 import org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompileTool
 import java.io.File
 
 /**
@@ -143,6 +144,9 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
       it.preview.renderDelayMs.convention(2500L)
       it.preview.sdkModeEnabled.convention(false)
       it.preview.demoMode.convention(true)
+      // Every module's exclude list starts from `-Photswan.excludePatterns`, the one route every module can read
+      // under isolated projects. A module propagation reaches also follows the applier's ([followApplier]).
+      it.excludePatterns.addAll(excludePatternsSeed(target))
     }
     // `withId` fires immediately if the Compose plugin is already applied, otherwise when it is applied.
     // The check inside `whenEvaluated` handles the case where it never is.
@@ -1921,7 +1925,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
    * Applies this plugin to every Compose library subproject of the root project, so the consumer declares HotSwan
    * once: `com.android.library`, `com.android.kotlin.multiplatform.library`, and pure-KMP Compose libraries without
    * AGP (see [registerPropagationTarget]). `withPlugin` callbacks fire whether those plugins are applied before or
-   * after registration. Subprojects that already apply HotSwan keep their own configuration.
+   * after registration. Subprojects that already apply HotSwan keep their own wiring. Every subproject reached, by
+   * this apply or its own, follows [appProject]'s exclude patterns and `instrumentObjects` ([followApplier]).
    *
    * Only called from a module that owns the app (the `com.android.application` callback, or the KMP module declaring
    * the iOS `binaries.framework { }`, see [ownsIosFrameworkBinary]); [claimPropagationOnce] admits the first per build.
@@ -1936,13 +1941,20 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
     // Before the once-per-build claim: every app module (a second application, or the Android app when the iOS
     // module claimed first) must carry the note on its own reloads.
     if (IsolatedProjects.active(appProject)) {
-      if (!settingsPluginApplied(appProject)) markIsolatedWithoutSettingsPlugin(appProject)
+      if (!settingsPluginApplied(appProject)) {
+        markIsolatedWithoutSettingsPlugin(appProject)
+      } else {
+        // The settings plugin's modules cannot read this module's `hotSwanCompiler { }`, so say what does not reach
+        // them once the block has run.
+        appProject.whenEvaluated { warnSettingsNotFollowedUnderIsolatedProjects(this) }
+      }
       return
     }
     // At most one propagation per build, as a correctness guard: with both an Android application module and an
     // iOS framework-owning module, two `evaluationDependsOn` walks would each reach the other module mid-walk,
     // and Gradle would throw `CircularReferenceException`. Both sources apply the plugin to the same set by the
-    // same rule, so first-wins loses nothing.
+    // same rule. The modules follow the first one's exclude patterns and `instrumentObjects` ([followApplier]), so
+    // with two app modules the other's block reaches only itself; settings for all of them go in gradle.properties.
     if (!claimPropagationOnce(appProject)) return
     // Paths of the subprojects this propagation applied the plugin to. Only these can be hidden by
     // configure-on-demand; a module that already had the plugin has its own route. Synchronized because Gradle
@@ -1952,6 +1964,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
     // Android modules Gradle configured before this one: see [lateAndroidTargetsWarning].
     val lateAndroidTargets: MutableSet<String> =
       java.util.Collections.synchronizedSet(sortedSetOf<String>())
+    // What the modules this propagation reaches follow; see [InterpreterExtension.inheritFrom].
+    val appExtension = appProject.extensions.getByType(InterpreterExtension::class.java)
     // Read when the reload runs (or when the configuration cache is written), after `evaluationDependsOn` below has
     // configured every module, so the set is final.
     appProject.tasks.withType(HotReloadTask::class.java).configureEach { task ->
@@ -1984,6 +1998,10 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
           sub.pluginManager.apply(InterpreterCompilerGradlePlugin::class.java)
           propagationApplied += sub.path
         }
+        // Whoever applied HotSwan here (this propagation, the module's build file, a convention plugin, a root block or
+        // the settings plugin), the module follows this one's settings, so the result does not depend on the order
+        // Gradle configures modules in (#69).
+        followApplier(sub, appExtension)
       }
     }
     // Force every subproject to be configured at the app's configuration time, so the `withPlugin` callbacks
@@ -2062,6 +2080,23 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
 
   /** Whether the settings plugin is applied to this build; it records itself under its own id. */
   private fun settingsPluginApplied(project: Project): Boolean = BuildScope.settingsPluginVersion(project) != null
+
+  /**
+   * Under isolated projects the settings plugin applies HotSwan to the other modules, which cannot read [appProject]'s
+   * settings. Warns when its `hotSwanCompiler { }` sets something they would otherwise follow
+   * ([InterpreterExtension.inheritFrom]).
+   */
+  private fun warnSettingsNotFollowedUnderIsolatedProjects(appProject: Project) {
+    val extension = appProject.extensions.getByType(InterpreterExtension::class.java)
+    isolatedProjectsUnfollowedSettingsWarning(
+      applierPath = appProject.path,
+      excludePatterns = extension.excludePatterns.get(),
+      seededExcludePatterns = excludePatternsSeed(appProject).get(),
+      instrumentObjects = extension.instrumentObjects.get(),
+      seededInstrumentObjects = appProject.providers.gradleProperty("hotswan.instrumentObjects")
+        .map { it.toBoolean() }.getOrElse(true),
+    )?.let { appProject.logger.warn(it) }
+  }
 
   /**
    * `true` for the first caller of [propagateToSubprojects] in this build, `false` for every later one. Keyed on
@@ -2345,6 +2380,15 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
           kotlinCompilation.compileTaskProvider.map { it.outputs.files },
         )
         task.shimRewriteEnabled.convention(project.provider { extension.dispatchRewriteEnabled.get() })
+        // Compiled bodies kept in the shims, behind a dispatch guard, so a coroutine runs where no dispatcher can
+        // serve its class. On unless `-Photswan.keepCoroutineCompiledBodies=false`, an A/B and escape switch.
+        task.keepCompiledBodies.convention(
+          project.providers.gradleProperty("hotswan.keepCoroutineCompiledBodies").map { it.toBoolean() }.orElse(true),
+        )
+        // The classpath kotlinc compiles against, where the compiler plugin also looks for `dispatchReady`.
+        task.compileClasspath.from(
+          kotlinCompilation.compileTaskProvider.map { compile -> (compile as? KotlinCompileTool)?.libraries ?: emptyList<File>() },
+        )
         task.originalsOutputDir.convention(
           project.layout.buildDirectory.dir("hotswan-v2/interp-coroutine/$dirKey"),
         )
@@ -4760,6 +4804,60 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
 
     /** Extra-property key marking a module the propagation reached. See [propagateToSubprojects]. */
     private const val PROPAGATED_MARKER: String = "com.skydoves.compose.hotswan.propagated"
+
+    /** Extra-property key marking a module that already follows an applier. See [followApplier]. */
+    private const val FOLLOWS_APPLIER_KEY: String = "com.skydoves.compose.hotswan.followsApplier"
+
+    /**
+     * Makes [module], a module [propagateToSubprojects] reached, follow [applier]'s settings
+     * ([InterpreterExtension.inheritFrom]), once. A module whose HotSwan copy came from another classloader has no
+     * extension of this type and keeps its own; the setup's root `apply false` avoids that.
+     */
+    internal fun followApplier(module: Project, applier: InterpreterExtension) {
+      val extension = module.extensions.findByType(InterpreterExtension::class.java) ?: return
+      val extras = module.extensions.extraProperties
+      if (extras.has(FOLLOWS_APPLIER_KEY)) return
+      extras.set(FOLLOWS_APPLIER_KEY, true)
+      extension.inheritFrom(applier, excludePatternsSeed(module))
+    }
+
+    /** The patterns of [PROP_EXCLUDE_PATTERNS] as [project] reads them, empty when it is not set. */
+    internal fun excludePatternsSeed(project: Project): Provider<List<String>> =
+      project.providers.gradleProperty(PROP_EXCLUDE_PATTERNS).map(::parseExcludePatterns).orElse(emptyList())
+
+    /**
+     * Gradle property seeding every module's [InterpreterExtension.excludePatterns], a comma-separated list. Gradle
+     * properties are the one setting every module can read under isolated projects.
+     */
+    internal const val PROP_EXCLUDE_PATTERNS: String = "hotswan.excludePatterns"
+
+    /** [PROP_EXCLUDE_PATTERNS]'s value as patterns: comma-separated, blanks around them and empty entries dropped. */
+    internal fun parseExcludePatterns(value: String): List<String> =
+      value.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+
+    /**
+     * What [applierPath]'s `hotSwanCompiler { }` sets beyond the `hotswan.*` Gradle properties among the options the
+     * other modules follow without isolated projects ([InterpreterExtension.inheritFrom]), and the `gradle.properties`
+     * lines that give every module the same; `null` when it sets nothing beyond them.
+     */
+    internal fun isolatedProjectsUnfollowedSettingsWarning(
+      applierPath: String,
+      excludePatterns: List<String>,
+      seededExcludePatterns: List<String>,
+      instrumentObjects: Boolean,
+      seededInstrumentObjects: Boolean,
+    ): String? {
+      val lines = listOfNotNull(
+        excludePatterns.takeIf { (it - seededExcludePatterns.toSet()).isNotEmpty() }
+          ?.let { "$PROP_EXCLUDE_PATTERNS=${it.distinct().joinToString(",")}" },
+        instrumentObjects.takeIf { it != seededInstrumentObjects }?.let { "hotswan.instrumentObjects=$it" },
+      )
+      if (lines.isEmpty()) return null
+      return "hotswan: $applierPath's hotSwanCompiler { } applies to $applierPath only in this build. Under Gradle " +
+        "isolated projects the modules the HotSwan settings plugin applies HotSwan to cannot read another module's " +
+        "settings, so they do not get these values. To give every module these values, put them in gradle.properties: " +
+        lines.joinToString(", ") { "`$it`" }
+    }
 
     /**
      * The module shapes [propagateToSubprojects] hands the plugin to, each named by the plugin that identifies it: the

@@ -17,7 +17,7 @@ package com.skydoves.compose.hotswan.interpreter.runtime
 
 import com.skydoves.compose.hotswan.interpreter.runtime.testutil.StubArtBridge
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.objectweb.asm.Opcodes
@@ -37,9 +37,11 @@ import org.objectweb.asm.tree.ClassNode
  * `default Comparator reversed()` the carrier never declares.
  *
  * Coverage:
- *  1. platform-interface default not in methodTable: soft-degraded to the return-type default (no
- *     `error`, no recursive native invoke; invoking through the carrier proxy would re-enter the handler
- *     and overflow the stack).
+ *  1. platform-interface default not in methodTable: its own body runs with the carrier's proxy as
+ *     receiver, so the answer is what a compiled class that never overrode it gets (no `error`, no
+ *     recursion). These tests first pinned the return type's default instead, which is right only for an
+ *     empty `void` body and read `MeasurePolicy.maxIntrinsicWidth` as 0 (issue #70; see
+ *     [CarrierInheritedDefaultTest]).
  *  2. genuinely absent method (no platform supertype declares it): still fails loudly, preserving the
  *     real-missing-override contract.
  */
@@ -67,41 +69,46 @@ class ArtSupertypeDefaultDispatchTest {
     return InterpretedClass(cn)
   }
 
-  // ─── 1. platform-interface default method, resolved natively ─────────────
+  // ─── 1. platform-interface default method, run with its own body ──────────
 
-  @Test fun `unoverridden platform interface default soft-degrades, no error, no recursion`() {
+  @Test fun `unoverridden platform interface default runs its own body on the carrier proxy`() {
     val ic = carrier("synth/MyComparatorCarrier", "java/util/Comparator")
     val classTable = ClassTable().also { it.installNew(ic) }
     val interpreter = StackInterpreter(classTable, ResolvingBridge())
     val inst = InterpreterInstance(ic)
 
-    // `Comparator.reversed()` is a non-abstract default declared on the platform interface the carrier
-    // never overrode. Resolves to the return-type default for `Ljava/util/Comparator;` (null). No
-    // exception, no ArtBridge.invoke (ResolvingBridge.invoke would throw NotImplementedError), no
-    // StackOverflow.
+    // `Comparator.reversed()` is `Collections.reverseOrder(this)`: a reverse comparator wrapping the
+    // receiver. No exception, no ArtBridge.invoke (ResolvingBridge.invoke would throw
+    // NotImplementedError), no StackOverflow.
     val result = interpreter.dispatchOnInterpreterInstance(
       inst,
       "reversed()Ljava/util/Comparator;",
       arrayOf<Any?>(),
     )
-    assertNull("object return type → type-default null", result)
+
+    @Suppress("UNCHECKED_CAST")
+    val reversed = result as Comparator<Any?>
+    // Reversing it again unwraps to the receiver the default body was given: the carrier's proxy.
+    assertSame(interpreter.coerceForArtBoundary(inst), java.util.Collections.reverseOrder(reversed))
   }
 
-  @Test fun `void platform default soft-degrades to null`() {
-    // `Iterator.remove()` is a JDK default (`default void remove()`).
+  @Test fun `void platform default runs its body and throws what a compiled class would`() {
+    // `Iterator.remove()` is a JDK default whose body throws UnsupportedOperationException("remove"),
+    // so a compiled iterator that never overrides it throws here too, unwrapped.
     val ic = carrier("synth/MyIteratorCarrier", "java/util/Iterator")
     val classTable = ClassTable().also { it.installNew(ic) }
     val interpreter = StackInterpreter(classTable, ResolvingBridge())
     val inst = InterpreterInstance(ic)
 
-    val result = interpreter.dispatchOnInterpreterInstance(
-      inst,
-      "remove()V",
-      arrayOf<Any?>(),
-    )
-    // Void soft-degrades to the interpreter's void sentinel (Unit); the point is no `error(...)` and no
-    // recursion, not the exact sentinel.
-    assertEquals("void → Unit sentinel", Unit, result)
+    val failure = runCatching {
+      interpreter.dispatchOnInterpreterInstance(
+        inst,
+        "remove()V",
+        arrayOf<Any?>(),
+      )
+    }.exceptionOrNull()
+    assertTrue("expected the default body's own exception, got $failure", failure is UnsupportedOperationException)
+    assertEquals("remove", failure?.message)
   }
 
   // ─── 2. genuinely absent method still fails loudly ────────────────────────

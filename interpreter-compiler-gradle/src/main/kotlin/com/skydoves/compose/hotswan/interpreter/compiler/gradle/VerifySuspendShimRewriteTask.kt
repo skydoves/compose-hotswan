@@ -27,6 +27,7 @@ import org.gradle.api.tasks.TaskAction
 import org.gradle.work.DisableCachingByDefault
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.tree.ClassNode
+import org.objectweb.asm.tree.JumpInsnNode
 import org.objectweb.asm.tree.LdcInsnNode
 import org.objectweb.asm.tree.MethodInsnNode
 
@@ -39,7 +40,12 @@ import org.objectweb.asm.tree.MethodInsnNode
  *  - rewrite shape: `invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;` and every non-abstract
  *    `create`/`invoke` override and bridge is the deterministic dispatch shim (`LDC <cn.name>`,
  *    `LDC "<name+desc>"`, exactly one `INVOKESTATIC …Interpreter.dispatch`), so a regression in
- *    `rewriteMethodBodiesToDispatch` (swapped LDC operands, dropped argument, leftover original body) fails;
+ *    `rewriteMethodBodiesToDispatch` (swapped LDC operands, dropped argument, leftover original body) fails. A shim
+ *    that keeps its compiled body starts with the guard (`LDC <cn.name>`, `INVOKESTATIC …Interpreter.dispatchReady`,
+ *    `IFEQ`), and the `IFEQ` target holds exactly the call into its private twin `<name>$hotswanCompiled` of the
+ *    same descriptor (every parameter loaded in order) and its return. The rewrite decides once per run whether
+ *    shims keep their body, so a directory that mixes guarded and bare shims is a partial or stale rewrite and
+ *    fails. The lifecycle line counts the guarded classes, so a gate expecting them can tell when they are gone;
  *  - spill-field convention: the rewrite touches only method bodies, so the class keeps kotlinc's
  *    coroutine-lowering field layout: exactly one `label: int` plus spill slots `<L|I|J|F|D>$<n>` whose
  *    descriptor matches the prefix. The interpreter reads these by name and descriptor when resuming, so a
@@ -70,6 +76,9 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
     val findings = mutableListOf<String>()
     var checked = 0
     var failures = 0
+    // Classes whose every rewritten method keeps its compiled body, and those with none that does.
+    var guardedClasses = 0
+    var bareClasses = 0
     if (dir.isDirectory) {
       dir.walkTopDown().filter { it.isFile && it.name.endsWith(".class") }.forEach { f ->
         val bytes = f.readBytes()
@@ -89,6 +98,7 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
           failures += 1
           return@forEach
         }
+        var guardedMethods = 0
         for (mn in toCheck) {
           val nameAndDesc = mn.name + mn.desc
           // Check the exact shim shape, not just that a dispatch call exists: `LDC <cn.name>`, then
@@ -98,17 +108,41 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
               it is org.objectweb.asm.tree.LineNumberNode ||
               it is org.objectweb.asm.tree.FrameNode
           }
-          val ldc0 = realInsns.getOrNull(0) as? LdcInsnNode
-          val ldc1 = realInsns.getOrNull(1) as? LdcInsnNode
+          // A guarded shim: `LDC <cn.name>; INVOKESTATIC dispatchReady; IFEQ <compiled>`, then the dispatch body.
+          val guardCall = realInsns.getOrNull(1) as? MethodInsnNode
+          val guarded = guardCall?.owner == ClassFileAsmUtils.INTERPRETER_OWNER && guardCall.name == "dispatchReady"
+          val dispatchBody = if (guarded) realInsns.drop(3) else realInsns
+          val ldc0 = dispatchBody.getOrNull(0) as? LdcInsnNode
+          val ldc1 = dispatchBody.getOrNull(1) as? LdcInsnNode
           val dispatchCalls = realInsns.count { insn ->
             insn is MethodInsnNode && insn.owner == ClassFileAsmUtils.INTERPRETER_OWNER && insn.name == "dispatch"
           }
-          val ok = ldc0?.cst == cn.name && ldc1?.cst == nameAndDesc && dispatchCalls == 1
+          val twinName = mn.name + ClassFileAsmUtils.COMPILED_FALLBACK_SUFFIX
+          val guardOk = !guarded || (
+            (realInsns[0] as? LdcInsnNode)?.cst == cn.name &&
+              (realInsns.getOrNull(2) as? JumpInsnNode)?.let { keptBodyCallAt(it, cn.name, mn, twinName) } == true &&
+              // The kept body runs only through that call, the shim's one call into its own class.
+              realInsns.count { it is MethodInsnNode && it.owner == cn.name } == 1 &&
+              cn.methods.any {
+                it.name == twinName && it.desc == mn.desc && (it.access and org.objectweb.asm.Opcodes.ACC_PRIVATE) != 0
+              }
+            )
+          if (guarded) guardedMethods += 1
+          val ok = ldc0?.cst == cn.name && ldc1?.cst == nameAndDesc && dispatchCalls == 1 && guardOk
           if (ok) {
-            findings += "  OK   ${cn.name}.$nameAndDesc → Interpreter.dispatch (shape verified)"
+            findings += "  OK   ${cn.name}.$nameAndDesc → Interpreter.dispatch" +
+              (if (guarded) " behind dispatchReady, compiled body in $twinName" else "") + " (shape verified)"
           } else {
             findings += "  FAIL ${cn.name}.$nameAndDesc rewrite shape mismatch " +
-              "(ldc0=${ldc0?.cst}, ldc1=${ldc1?.cst}, dispatchCalls=$dispatchCalls)"
+              "(guarded=$guarded, guardOk=$guardOk, ldc0=${ldc0?.cst}, ldc1=${ldc1?.cst}, dispatchCalls=$dispatchCalls)"
+            failures += 1
+          }
+        }
+        when (guardedMethods) {
+          toCheck.size -> guardedClasses += 1
+          0 -> bareClasses += 1
+          else -> {
+            findings += "  FAIL ${cn.name}: $guardedMethods of ${toCheck.size} rewritten methods keep their compiled body"
             failures += 1
           }
         }
@@ -150,9 +184,15 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
         }
       }
     }
+    if (guardedClasses > 0 && bareClasses > 0) {
+      findings += "  FAIL $guardedClasses class(es) keep their compiled body and $bareClasses do not: the rewrite " +
+        "decides that once per run, so this is a partial or stale rewrite"
+      failures += 1
+    }
     val text = buildString {
       appendLine("# HotSwan v2 (d) — coroutine-impl shim rewrite-parity report")
       appendLine("checked: $checked")
+      appendLine("guarded: $guardedClasses")
       appendLine("failures: $failures")
       findings.forEach { appendLine(it) }
       if (checked == 0) appendLine("# (no coroutine-impl subclasses found — kill switch off, or no suspend lambdas in this module)")
@@ -167,7 +207,39 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
           "through Interpreter.dispatch. See ${report.get().asFile}.",
       )
     }
-    logger.lifecycle("[HotSwan v2] $checked coroutine-impl subclass(es) verified rewritten to dispatch.")
+    logger.lifecycle(
+      "[HotSwan v2] $checked coroutine-impl subclass(es) verified rewritten to dispatch, " +
+        "$guardedClasses keep their compiled body behind the dispatch guard.",
+    )
+  }
+
+  /**
+   * Whether the code at [jump]'s target is exactly `<load this and every parameter of [mn]>; INVOKESPECIAL
+   * [owner].[twinName]; <return>` (`INVOKESTATIC` for a static [mn]) and nothing after it.
+   */
+  private fun keptBodyCallAt(jump: JumpInsnNode, owner: String, mn: org.objectweb.asm.tree.MethodNode, twinName: String): Boolean {
+    if (jump.opcode != org.objectweb.asm.Opcodes.IFEQ) return false
+    val tail = generateSequence(jump.label.next) { it.next }.filter { it.opcode >= 0 }.toList()
+    val isStatic = (mn.access and org.objectweb.asm.Opcodes.ACC_STATIC) != 0
+    val loads = ArrayList<Pair<Int, Int>>()
+    var slot = 0
+    if (!isStatic) {
+      loads += org.objectweb.asm.Opcodes.ALOAD to 0
+      slot = 1
+    }
+    for (t in org.objectweb.asm.Type.getArgumentTypes(mn.desc)) {
+      loads += t.getOpcode(org.objectweb.asm.Opcodes.ILOAD) to slot
+      slot += t.size
+    }
+    if (tail.size != loads.size + 2) return false
+    val loadsOk = loads.indices.all { i ->
+      (tail[i] as? org.objectweb.asm.tree.VarInsnNode)?.let { it.opcode == loads[i].first && it.`var` == loads[i].second } == true
+    }
+    val call = tail[loads.size] as? MethodInsnNode
+    val callOk = call != null && call.owner == owner && call.name == twinName && call.desc == mn.desc &&
+      call.opcode == (if (isStatic) org.objectweb.asm.Opcodes.INVOKESTATIC else org.objectweb.asm.Opcodes.INVOKESPECIAL)
+    val returnOk = tail.last().opcode == org.objectweb.asm.Type.getReturnType(mn.desc).getOpcode(org.objectweb.asm.Opcodes.IRETURN)
+    return loadsOk && callOk && returnOk
   }
 
   internal companion object {

@@ -20,6 +20,7 @@ import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.tasks.CompileClasspath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.OutputDirectory
@@ -32,6 +33,7 @@ import org.gradle.work.Incremental
 import org.gradle.work.InputChanges
 import org.objectweb.asm.ClassReader
 import java.io.File
+import java.util.zip.ZipFile
 
 /**
  * Gradle/ASM post-processing of every Kotlin coroutine state-machine subclass in the consumer's compiled output.
@@ -53,7 +55,8 @@ import java.io.File
  *     `create`/`invoke` override and erased `FunctionN.invoke` bridge become
  *     `Interpreter.dispatch(this, "<name+desc>", arrayOf(this, args…))` (see
  *     `ClassFileAsmUtils.coroutineRewriteTargets`). Rewriting `create` means an edit to the lambda's captured
- *     variables hot-reloads too, not only an edit to the suspending body.
+ *     variables hot-reloads too, not only an edit to the suspending body. Each keeps its compiled body behind an
+ *     `Interpreter.dispatchReady` guard ([keepCompiledBodies]), for where no dispatcher can serve the class.
  *
  * The consumer's compiled `.class` files are never overwritten. `HotswanClassTransformTask` substitutes the
  * rewritten classes into the APK (`AndroidVariantWiring`), so a coroutine in non-composable code is an ART object
@@ -78,6 +81,29 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
   public abstract val shimRewriteEnabled: Property<Boolean>
 
   /**
+   * Keep each rewritten method's compiled body in a private twin behind an `Interpreter.dispatchReady` guard
+   * (`ClassFileAsmUtils.rewriteMethodBodiesToDispatch`), so the coroutine runs as compiled where no dispatcher can
+   * serve its class: in an Application's constructor and `attachBaseContext` (#75), and for a class no
+   * baseline holds (#64). On unless `-Photswan.keepCoroutineCompiledBodies=false`, an A/B and escape
+   * switch; off, a shim is the bare dispatch it was before.
+   */
+  @get:Input
+  public abstract val keepCompiledBodies: Property<Boolean>
+
+  /**
+   * The classpath the module compiled against. The guard calls `Interpreter.dispatchReady`, which a runtime older
+   * than 2.4.0 lacks, so the bodies are kept only where the `Interpreter` on it declares that method: the check the
+   * compiler plugin makes before it guards a function. A classpath that holds no `Interpreter` cannot tell, and keeps
+   * them, as the runtime the HotSwan plugin adds has it.
+   */
+  @get:CompileClasspath
+  public abstract val compileClasspath: ConfigurableFileCollection
+
+  init {
+    keepCompiledBodies.convention(true)
+  }
+
+  /**
    * Where the original coroutine-impl subclass bytes are copied so the extract/push pipeline ships them to the
    * runtime. Default `<projectDir>/build/hotswan-v2/interp-coroutine/<variant>/`. Written under their
    * internal-name path without renaming.
@@ -98,6 +124,10 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
     val originalsDir = originalsOutputDir.get().asFile
     val rewrittenDir = rewrittenOutputDir.get().asFile
     val enabled = shimRewriteEnabled.get()
+    // Both inputs are non-incremental, so a change to either re-emits every class with the new answer. Asked only
+    // when a class is emitted: an incremental run that touches no coroutine class (most reloads) scans nothing.
+    val keepCompiledAnswer = lazy { keepCompiledBodies.get() && runtimeDeclaresDispatchReady() }
+    val keepCompiled by keepCompiledAnswer
 
     // Safe to run incrementally: for coroutine-impl subclasses the relative path under the source root is the
     // class's own internal name + ".class" (kotlinc never renames them, and they do not get the `_INTERP` rename),
@@ -130,13 +160,14 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
           templateCount += 1
           return@forEach
         }
-        if (emitClass(originalBytes, originalsDir, rewrittenDir, roots)) rewrittenCount += 1
+        if (emitClass(originalBytes, originalsDir, rewrittenDir, roots, keepCompiled)) rewrittenCount += 1
       }
       // No `project.*` access here: it breaks the configuration cache at execution time.
       logger.lifecycle(
         "[HotSwan v2] rewrote $rewrittenCount coroutine-impl subclass(es) " +
           "(invokeSuspend + create/invoke) → $rewrittenDir; originals → $originalsDir; " +
-          "left $templateCount inline-function template(s) native.",
+          "left $templateCount inline-function template(s) native" +
+          (if (keepCompiledAnswer.isInitialized()) "; ${keptCompiledNote(keepCompiled)}" else "") + ".",
       )
       return
     }
@@ -161,13 +192,42 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
       if (!ClassFileAsmUtils.isCoroutineImplSubclass(originalBytes)) return@forEach
       if (isCompiledFallback(originalBytes)) return@forEach
       if (isInlineTemplate(originalBytes)) return@forEach
-      if (emitClass(originalBytes, originalsDir, rewrittenDir, roots)) rewrittenCount += 1
+      if (emitClass(originalBytes, originalsDir, rewrittenDir, roots, keepCompiled)) rewrittenCount += 1
     }
     logger.lifecycle(
       "[HotSwan v2] [incremental]: re-rewrote $rewrittenCount changed " +
         "coroutine-impl subclass(es) (invokeSuspend + create/invoke) → $rewrittenDir; " +
-        "originals → $originalsDir.",
+        "originals → $originalsDir" + (if (keepCompiledAnswer.isInitialized()) "; ${keptCompiledNote(keepCompiled)}" else "") + ".",
     )
+  }
+
+  /** Says whether the shims kept their compiled bodies, and why not when they did not. */
+  private fun keptCompiledNote(keepCompiled: Boolean): String = when {
+    keepCompiled -> "compiled bodies kept behind the dispatch guard"
+    !keepCompiledBodies.get() -> "no compiled bodies kept (-Photswan.keepCoroutineCompiledBodies=false)"
+    else ->
+      "no compiled bodies kept: the interpreter-runtime this module compiles against has no " +
+        "Interpreter.dispatchReady (older than this plugin), so a coroutine that runs before the Application is " +
+        "published fails; use the interpreter-runtime version that matches the HotSwan Gradle plugin"
+  }
+
+  /**
+   * Whether the `Interpreter` on [compileClasspath] declares `dispatchReady`, which the guard calls; `true` when no
+   * `Interpreter` is there to ask (see [compileClasspath]).
+   */
+  private fun runtimeDeclaresDispatchReady(): Boolean {
+    val entry = ClassFileAsmUtils.INTERPRETER_OWNER + ".class"
+    for (root in compileClasspath.files) {
+      val bytes = when {
+        root.isDirectory -> File(root, entry).takeIf { it.isFile }?.readBytes()
+        root.isFile && root.name.endsWith(".jar") -> ZipFile(root).use { zip ->
+          zip.getEntry(entry)?.let { e -> zip.getInputStream(e).use { it.readBytes() } }
+        }
+        else -> null
+      } ?: continue
+      return ClassFileAsmUtils.declaresDispatchReady(bytes)
+    }
+    return true
   }
 
   /**
@@ -196,7 +256,13 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
    *
    * Precondition: [originalBytes] is a coroutine-impl subclass (`ClassFileAsmUtils.isCoroutineImplSubclass`).
    */
-  private fun emitClass(originalBytes: ByteArray, originalsDir: File, rewrittenDir: File, roots: List<File>): Boolean {
+  private fun emitClass(
+    originalBytes: ByteArray,
+    originalsDir: File,
+    rewrittenDir: File,
+    roots: List<File>,
+    keepCompiled: Boolean,
+  ): Boolean {
     val internalName = ClassReader(originalBytes).className
     // 1. Ship the original bytes under the internal-name path, so the runtime ClassTable registers them under
     //    `internalName` and `Interpreter.dispatch("Foo$method$1", …)` resolves.
@@ -216,6 +282,7 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
     val rewrittenBytes = ClassFileAsmUtils.rewriteMethodBodiesToDispatch(
       bytes = originalBytes,
       targetMethods = ClassFileAsmUtils.coroutineRewriteTargets(originalBytes),
+      keepCompiledBodies = keepCompiled,
     )
     rewrittenDir.resolve("$internalName.class").apply {
       parentFile.mkdirs()

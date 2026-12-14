@@ -473,6 +473,8 @@ public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/R
 
 public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/SuspendLambdaShimRewriteTask : org/gradle/api/DefaultTask {
 	public fun <init> ()V
+	public abstract fun getCompileClasspath ()Lorg/gradle/api/file/ConfigurableFileCollection;
+	public abstract fun getKeepCompiledBodies ()Lorg/gradle/api/provider/Property;
 	public abstract fun getOriginalsOutputDir ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getRewrittenOutputDir ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getShimRewriteEnabled ()Lorg/gradle/api/provider/Property;

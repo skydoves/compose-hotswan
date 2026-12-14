@@ -1893,11 +1893,12 @@ internal class StackInterpreter(
       "intercepted()Lkotlin/coroutines/Continuation;" -> inst.toArtProxy({ transitiveArtInterfacesOf(inst.ic) }, ::artProxyDispatch)
       "releaseIntercepted()V" -> Unit
       else -> {
-        // A non-abstract method declared by a platform interface the carrier implements, such as an
-        // API-level default (`onActivityPreCreated`) an anonymous callback never overrode: answer
-        // with the return type's default ([tryArtSupertypeDefault]). A genuinely missing user
+        // An interface `default` the carrier never overrode runs its own body
+        // ([tryArtInheritedDefault]). What that cannot resolve falls back to the return type's
+        // default for a platform interface ([tryArtSupertypeDefault]). A genuinely missing user
         // override still fails loudly below.
-        val resolved = tryArtSupertypeDefault(inst, nameAndDesc)
+        val inherited = tryArtInheritedDefault(inst, nameAndDesc, args)
+        val resolved = if (inherited !== ART_SUPERTYPE_UNRESOLVED) inherited else tryArtSupertypeDefault(inst, nameAndDesc)
         if (resolved !== ART_SUPERTYPE_UNRESOLVED) {
           resolved
         } else {
@@ -1971,6 +1972,71 @@ internal class StackInterpreter(
     val owner = runCatching { artBridge.loadArtClass(ownerInternalName) }.getOrNull()
       ?: return ART_SUPERTYPE_UNRESOLVED
     val declared = findInterfaceDefault(owner, nameAndDesc) ?: return ART_SUPERTYPE_UNRESOLVED
+    return invokeArtDefaultOnCarrier(inst, declared, mDesc, args)
+  }
+
+  /**
+   * Runs the ART interface `default` body that a virtual call of [nameAndDesc] on [inst] inherits,
+   * with the carrier's proxy as `this`, as ART would on the real class; [ART_SUPERTYPE_UNRESOLVED]
+   * when the carrier's interfaces give no single most-specific `default` (JVMS 5.4.3.3).
+   *
+   * A carrier inherits every `default` it does not override, and ART calls those on its proxy. An
+   * app-compiled `object : MeasurePolicy` carries bridges that `invokespecial` the defaults (they
+   * arrive through [tryArtInterfaceSuperDefault]), but a class regenerated from a library's inline
+   * function keeps the library's shape: ConstraintLayout's inline measure policy declares only
+   * `measure`, so Compose's `maxIntrinsicWidth` call lands here and must run `MeasurePolicy`'s own
+   * body (issue #70). A concrete method on the carrier's ART superclass chain outranks every
+   * `default` but cannot run on a carrier, so it stays unresolved, as [searchInterfaceDefault] does.
+   *
+   * Off with [InterpreterLambda.defaultMethodsEnabled], the switch for every proxy `default` route.
+   */
+  private fun tryArtInheritedDefault(inst: InterpreterInstance, nameAndDesc: String, args: Array<Any?>): Any? {
+    if (!InterpreterLambda.defaultMethodsEnabled) return ART_SUPERTYPE_UNRESOLVED
+    val paren = nameAndDesc.indexOf('(')
+    if (paren <= 0) return ART_SUPERTYPE_UNRESOLVED
+    val artSuper = firstArtSuperclassOf(inst.ic)
+    if (artSuper != null && artClassChainDeclaresConcrete(artSuper, nameAndDesc)) return ART_SUPERTYPE_UNRESOLVED
+    val candidates = transitiveArtInterfacesOf(inst.ic).mapNotNull { findInterfaceDefault(it, nameAndDesc) }.distinct()
+    val declared = mostSpecificDefault(candidates) ?: return ART_SUPERTYPE_UNRESOLVED
+    return invokeArtDefaultOnCarrier(inst, declared, nameAndDesc.substring(paren), args)
+  }
+
+  /** The first class up [ic]'s super chain that is not interpreter-resident, or null when none loads. */
+  private fun firstArtSuperclassOf(ic: InterpretedClass): Class<*>? {
+    var cur = ic
+    while (true) {
+      val superName = cur.superName ?: return null
+      cur = classTable.findInterpretedClass(superName)
+        ?: return runCatching { artBridge.loadArtClass(superName) }.getOrNull()
+    }
+  }
+
+  /** `(ART class, name+desc)` to whether the class or a superclass declares that method concretely. */
+  private val artConcreteCache = java.util.concurrent.ConcurrentHashMap<Pair<Class<*>, String>, Boolean>()
+
+  /** Cached: whether [start] or a superclass declares [nameAndDesc] as a concrete instance method. */
+  private fun artClassChainDeclaresConcrete(start: Class<*>, nameAndDesc: String): Boolean =
+    artConcreteCache.computeIfAbsent(start to nameAndDesc) {
+      val paren = nameAndDesc.indexOf('(')
+      val name = nameAndDesc.substring(0, paren)
+      val desc = nameAndDesc.substring(paren)
+      generateSequence(start) { it.superclass }.any { klass ->
+        klass.declaredMethods.any { dm ->
+          dm.name == name &&
+            !java.lang.reflect.Modifier.isStatic(dm.modifiers) &&
+            !java.lang.reflect.Modifier.isAbstract(dm.modifiers) &&
+            Type.getMethodDescriptor(dm) == desc
+        }
+      }
+    }
+
+  /** Runs `default` method [declared] on [inst]'s proxy; [ART_SUPERTYPE_UNRESOLVED] when the proxy does not implement it. */
+  private fun invokeArtDefaultOnCarrier(
+    inst: InterpreterInstance,
+    declared: java.lang.reflect.Method,
+    mDesc: String,
+    args: Array<Any?>,
+  ): Any? {
     // The carrier's Proxy, not [coerceForArtBoundary]: for a suspend-continuation carrier that
     // returns the continuation bridge, which implements only the coroutine interfaces and would
     // fail the `isInstance` check below.
@@ -2051,27 +2117,30 @@ internal class StackInterpreter(
       }
       queue.addAll(c.interfaces)
     }
+    return mostSpecificDefault(candidates)
+  }
+
+  /** The maximally-specific declarer among [candidates], or null when none or several remain. */
+  private fun mostSpecificDefault(candidates: List<java.lang.reflect.Method>): java.lang.reflect.Method? {
     if (candidates.size == 1) return candidates[0]
-    // Keep only the maximally-specific declarers, and accept only an unambiguous winner.
     return candidates.filter { a ->
       candidates.none { b -> b !== a && a.declaringClass.isAssignableFrom(b.declaringClass) }
     }.singleOrNull()
   }
 
   /**
-   * After a method-table miss on a carrier: if [nameAndDesc] is a non-abstract method declared by a
-   * platform interface the carrier implements (`android/`, `androidx/`, `java/`, `javax/`,
-   * `kotlin/`), answer with the return type's default value; otherwise [ART_SUPERTYPE_UNRESOLVED],
-   * so a genuinely missing user override still fails loudly. Abstract platform methods are skipped:
-   * an unoverridden one would not have compiled.
+   * After a method-table miss on a carrier that [tryArtInheritedDefault] could not resolve (its switch
+   * is off, a concrete superclass method outranks the default, or no single `default` wins): if
+   * [nameAndDesc] is a non-abstract method declared by a platform interface the carrier implements
+   * (`android/`, `androidx/`, `java/`, `javax/`, `kotlin/`), answer with the return type's default
+   * value; otherwise [ART_SUPERTYPE_UNRESOLVED], so a genuinely missing user override still fails
+   * loudly. Abstract platform methods are skipped: an unoverridden one would not have compiled.
    *
-   * Soft-degrading rather than running the real default body: calling the method on the carrier's
-   * proxy would re-enter this dispatch and recurse forever, `InvocationHandler.invokeDefault` does
-   * not exist on ART, and the methods reached here are back-compat defaults with empty bodies and
-   * `void` returns (`ActivityLifecycleCallbacks.onActivityPreCreated` and similar listener
-   * defaults), so the type default is correct. The INVOKESPECIAL path
-   * ([tryArtInterfaceSuperDefault]) does run the body, because `super.foo()` must execute the
-   * parent's code.
+   * The type default is right only for an empty `void` default (`onActivityPreCreated`). It was the
+   * first answer on the belief that the real body could not run on a proxy, which
+   * [InterfaceDefaultInvoker] disproves; for a default that computes a value it is wrong
+   * (`MeasurePolicy.maxIntrinsicWidth` read as 0, issue #70). It stays as the fallback so that turning
+   * the switch off restores the earlier behavior exactly.
    */
   private fun tryArtSupertypeDefault(
     inst: InterpreterInstance,
@@ -2385,7 +2454,10 @@ internal class StackInterpreter(
    * their own pin ([InterpreterInstance.pinnedInvokeSuspend]).
    *
    * Remembered when the interpreter constructs the coroutine, or else on its first resume; both
-   * resume routes read it through [coroutineBodyFor].
+   * resume routes read it through [coroutineBodyFor]. A coroutine the interpreter did not construct was
+   * built by the APK's own code, the shim's compiled body before the Application was published
+   * (#75), so on its first resume it is remembered on the APK's state machine, which a push
+   * since then may have replaced.
    */
   private val coroutineBodies = java.util.Collections.synchronizedMap(java.util.WeakHashMap<Any, CoroutineBody>())
 
@@ -2410,8 +2482,14 @@ internal class StackInterpreter(
    * resume. Any other body keeps it where it is; coroutines created after the swap run the new one.
    */
   internal fun coroutineBodyFor(receiver: Any, ic: InterpretedClass, current: MethodNode): MethodNode {
+    // Read before the lock: on a first sight it may parse the class's APK bytes.
+    val installed = if (coroutineBodies.containsKey(receiver)) {
+      null
+    } else {
+      classTable.baselineMethod(ic.internalName, INVOKE_SUSPEND_NAME_DESC)
+    }
     synchronized(coroutineBodies) {
-      val body = coroutineBodies.getOrPut(receiver) { CoroutineBody(current) }
+      val body = coroutineBodies.getOrPut(receiver) { CoroutineBody(installed ?: current) }
       val running = body.running
       if (running === current) return current
       if (body.refused === current) return running

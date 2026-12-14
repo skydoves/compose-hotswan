@@ -19,6 +19,7 @@ import org.gradle.api.Action
 import org.gradle.api.model.ObjectFactory
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import javax.inject.Inject
 
 /**
@@ -43,6 +44,28 @@ import javax.inject.Inject
  *  - anything else is an exact FQN match, so a wildcard not preceded by `.` (`com.foo.Bar*`) is literal and matches
  *    nothing.
  * The patterns are applied by `ClassSplitter` in the compiler plugin, whose matcher is the single source of truth.
+ *
+ * Where to configure it: in the module you apply HotSwan to. The Compose modules its propagation reaches follow that
+ * module's [excludePatterns] and [instrumentObjects], which say which classes are instrumented (see [inheritFrom]).
+ * The other options apply to the module that sets them; most of the switches take a `hotswan.<option>` Gradle property
+ * that sets every module. Two more routes reach every module:
+ *  - `gradle.properties`, which every module reads, also under Gradle isolated projects (where one module cannot read
+ *    another's settings, so nothing follows the applying module). `hotswan.excludePatterns` takes a comma-separated
+ *    list that every module's [excludePatterns] starts from; `hotswan.instrumentObjects` and `hotswan.debugOnly` set
+ *    those flags:
+ *    ```properties
+ *    hotswan.excludePatterns=com.example.storage.**,com.example.legacy.*
+ *    ```
+ *  - the root build script, without isolated projects:
+ *    ```kotlin
+ *    subprojects {
+ *      plugins.withId("com.github.skydoves.compose.hotswan.compiler") {
+ *        extensions.configure<com.skydoves.compose.hotswan.interpreter.compiler.gradle.InterpreterExtension> {
+ *          exclude("com.example.storage.**")
+ *        }
+ *      }
+ *    }
+ *    ```
  *
  * [strictManifestLint] is deprecated and has no effect: [ManifestLintTask] is not registered by any build.
  */
@@ -109,6 +132,10 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
   /**
    * FQN patterns whose matching classes are left out of the dispatch rewrite. See the class KDoc for the pattern
    * grammar.
+   *
+   * Starts with the `hotswan.excludePatterns` Gradle property's patterns, plus, in a module the applying module's
+   * propagation reaches, that module's own patterns ([inheritFrom]). [exclude] adds to the list;
+   * `excludePatterns.set(...)` replaces this module's list.
    */
   public abstract val excludePatterns: ListProperty<String>
 
@@ -156,7 +183,8 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
    * (the runtime pins the self-`INSTANCE` read to the one real singleton), so `init {}` body edits do not hot-reload.
    * Objects implementing `java.io.Serializable` / `android.os.Parcelable` are skipped.
    *
-   * Default `true`. Disable per module with `hotSwanCompiler { instrumentObjects.set(false) }`, or globally via the
+   * Default `true`. Disable with `hotSwanCompiler { instrumentObjects.set(false) }` in the module you apply HotSwan to
+   * (the modules its propagation reaches follow it, see [inheritFrom]), in one module's own block, or globally via the
    * Gradle property `-Photswan.instrumentObjects=false`.
    */
   public abstract val instrumentObjects: Property<Boolean>
@@ -189,7 +217,8 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
    * }
    * ```
    *
-   * Can also be set globally via the Gradle property `-Photswan.debugOnly=false`.
+   * Per module: the modules HotSwan's propagation reaches do not follow it ([inheritFrom] says why). Set it for every
+   * module with the Gradle property `-Photswan.debugOnly=false`.
    *
    * A `com.android.kotlin.multiplatform.library` module compiles a single, build-type-agnostic `main` compilation whose
    * output feeds both the app's debug and release builds, so it cannot be excluded from release in isolation; the
@@ -314,6 +343,33 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
   /** Appends multiple patterns; equivalent to `excludePatterns.addAll(patterns.toList())`. */
   public fun exclude(vararg patterns: String) {
     excludePatterns.addAll(patterns.toList())
+  }
+
+  /**
+   * Makes this module follow [applier], the extension of the module whose propagation reached it, so
+   * `hotSwanCompiler { }` is written once, where HotSwan is applied (#69). It does not matter who applied
+   * HotSwan here (that propagation, the module's own build file, a convention plugin, a root block, the settings
+   * plugin): every module propagation reaches follows. Lazy, because the applier's block usually runs after
+   * propagation has reached this module.
+   *
+   * What follows is what says which classes are instrumented, a decision for the whole app:
+   *  - [excludePatterns]: the applier's patterns beyond [seeded] (the `hotswan.excludePatterns` patterns, which this
+   *    module already has) are added to this module's list, so its own [exclude] adds a pattern without dropping the
+   *    applier's. A pattern names classes, not a module, so one that matches nothing here costs nothing.
+   *  - [instrumentObjects], as a convention, so this module's own `.set(...)` still wins.
+   *
+   * Both are read only when a compilation asks, which is why this can be wired after the module's `apply()`, also on
+   * a module Gradle configured before the applier. An option read while configuring cannot follow this way.
+   *
+   * The rest is for the module that sets it: [debugOnly] (`false` instruments release builds, and a library shared by
+   * two app modules would carry HotSwan into the release build of the one that did not ask), [dispatchRewriteEnabled]
+   * (`false` on the app must not switch off every library), [literalPatching] (the IDE reads it per module),
+   * [desktopEnabled], the iOS pass flags, [iosBundleId] (the app's identity), [strictManifestLint] and [preview] (read
+   * only on the app). Most of the switches take a `hotswan.<option>` Gradle property that sets every module at once.
+   */
+  internal fun inheritFrom(applier: InterpreterExtension, seeded: Provider<List<String>>) {
+    excludePatterns.addAll(applier.excludePatterns.zip(seeded) { patterns, seed -> patterns - seed.toSet() })
+    instrumentObjects.convention(applier.instrumentObjects)
   }
 
   internal companion object {

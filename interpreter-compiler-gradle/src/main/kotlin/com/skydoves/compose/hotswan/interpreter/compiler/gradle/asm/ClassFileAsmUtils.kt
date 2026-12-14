@@ -1166,33 +1166,149 @@ internal object ClassFileAsmUtils {
    *  - reference: `checkcast`, `areturn`;
    *  - primitive: `checkcast` to the boxed wrapper, unbox (`intValue()` etc.), primitive return.
    *
-   * No `COMPUTE_FRAMES` (see [renameClass]): the new body is linear (no branches, no try-catch), so it
-   * needs no StackMapTable frames. Existing frame nodes, try-catch blocks and local variable tables are
-   * cleared and `maxStack` / `maxLocals` set here; the writer uses `COMPUTE_MAXS` only, so other
-   * methods keep their frames.
+   * With [keepCompiledBodies], each method keeps its compiled body in a private twin of the same descriptor,
+   * `<name>`[COMPILED_FALLBACK_SUFFIX], and dispatches only where the runtime can run its class, as a method the
+   * compiler plugin rewrites does:
+   * ```
+   * if (Interpreter.dispatchReady("<internalName>")) return <the dispatch above>
+   * return this.<name>$hotswanCompiled(<every parameter>)
+   * ```
+   * Without a twin nothing can run a coroutine where no dispatcher serves its class: in an Application's
+   * constructor and `attachBaseContext`, before Android publishes the Application (#75), and for a class
+   * no baseline holds, whose dispatch returns a type default (#64). The twin is the original method
+   * moved, instructions, frames, try-catch blocks and debug tables unchanged, so it runs exactly what kotlinc
+   * compiled, on the same fields the interpreter reads when it resumes the coroutine. The runtime's copy of the
+   * class (the shipped original) has no twin, so a reload still replaces the whole body.
+   *
+   * No `COMPUTE_FRAMES` (see [renameClass]): the dispatch body is linear, and the guard's one branch gets a
+   * `F_SAME` frame written here, since nothing but the parameters is live at it. Try-catch blocks and local
+   * variable tables move to the twin or are cleared, and `maxStack` / `maxLocals` set here; the writer uses
+   * `COMPUTE_MAXS` only, so other methods keep their frames.
    *
    * @param bytes the `.class` bytes
    * @param targetMethods the `name + desc` strings whose bodies to rewrite
    *   (e.g. `{"invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;"}`)
+   * @param keepCompiledBodies keep each body in a twin behind an `Interpreter.dispatchReady` guard; the runtime the
+   *   class runs with must declare `dispatchReady` (2.4.0 and newer)
    * @return the rewritten `.class` bytes, or [bytes] unchanged if none of [targetMethods] is present.
    */
   fun rewriteMethodBodiesToDispatch(
     bytes: ByteArray,
     targetMethods: Set<String>,
+    keepCompiledBodies: Boolean = false,
   ): ByteArray {
     val cn = ClassNode()
     ClassReader(bytes).accept(cn, 0)
     val internalName = cn.name
+    val twins = ArrayList<org.objectweb.asm.tree.MethodNode>()
     var rewroteAny = false
     for (mn in cn.methods) {
       if (mn.name + mn.desc !in targetMethods) continue
+      val twin = if (keepCompiledBodies) moveBodyToTwin(mn) else null
       setDispatchBody(mn, internalName)
+      if (twin != null) {
+        guardDispatchBody(mn, internalName, twin, framesRequired = (cn.version and 0xFFFF) >= Opcodes.V1_6)
+        twins += twin
+      }
       rewroteAny = true
     }
     if (!rewroteAny) return bytes
+    cn.methods.addAll(twins)
     val cw = ClassWriter(ClassWriter.COMPUTE_MAXS)
     cn.accept(cw)
     return cw.toByteArray()
+  }
+
+  /**
+   * Moves [mn]'s body into a new private method named `<name>`[COMPILED_FALLBACK_SUFFIX] with the same descriptor,
+   * and leaves [mn] with an empty body for [setDispatchBody]. Annotations stay on [mn], the method callers see.
+   */
+  private fun moveBodyToTwin(mn: org.objectweb.asm.tree.MethodNode): org.objectweb.asm.tree.MethodNode {
+    // Private, so it is called directly and overrides nothing; a twin of the erased `invoke` bridge is no bridge.
+    val access = (mn.access and (Opcodes.ACC_PUBLIC or Opcodes.ACC_PROTECTED or Opcodes.ACC_BRIDGE).inv()) or
+      Opcodes.ACC_PRIVATE
+    val twin = org.objectweb.asm.tree.MethodNode(
+      access,
+      mn.name + COMPILED_FALLBACK_SUFFIX,
+      mn.desc,
+      mn.signature,
+      mn.exceptions?.toTypedArray(),
+    )
+    twin.instructions = mn.instructions
+    twin.tryCatchBlocks = mn.tryCatchBlocks
+    twin.localVariables = mn.localVariables
+    twin.visibleLocalVariableAnnotations = mn.visibleLocalVariableAnnotations
+    twin.invisibleLocalVariableAnnotations = mn.invisibleLocalVariableAnnotations
+    twin.maxStack = mn.maxStack
+    twin.maxLocals = mn.maxLocals
+    // Fresh containers, so the clearing in setDispatchBody does not reach the twin's.
+    mn.instructions = InsnList()
+    mn.tryCatchBlocks = ArrayList()
+    mn.localVariables = ArrayList()
+    mn.visibleLocalVariableAnnotations = null
+    mn.invisibleLocalVariableAnnotations = null
+    return twin
+  }
+
+  /**
+   * Puts `if (!Interpreter.dispatchReady(<internalName>)) return <twin>(<every parameter>)` in front of the dispatch
+   * body [setDispatchBody] gave [mn]. [framesRequired] for a class file of Java 6 or newer, which must carry a
+   * StackMapTable frame at the branch target.
+   */
+  private fun guardDispatchBody(
+    mn: org.objectweb.asm.tree.MethodNode,
+    internalName: String,
+    twin: org.objectweb.asm.tree.MethodNode,
+    framesRequired: Boolean,
+  ) {
+    val isStatic = (mn.access and Opcodes.ACC_STATIC) != 0
+    val compiled = org.objectweb.asm.tree.LabelNode()
+    val guard = InsnList().apply {
+      add(LdcInsnNode(internalName))
+      add(MethodInsnNode(Opcodes.INVOKESTATIC, INTERPRETER_OWNER, "dispatchReady", DISPATCH_READY_DESC, false))
+      add(org.objectweb.asm.tree.JumpInsnNode(Opcodes.IFEQ, compiled))
+    }
+    val fallback = InsnList().apply {
+      add(compiled)
+      // Only the parameters are live here, and the stack is empty: the method's initial frame.
+      if (framesRequired) add(org.objectweb.asm.tree.FrameNode(Opcodes.F_SAME, 0, null, 0, null))
+      var slot = 0
+      if (!isStatic) {
+        add(VarInsnNode(Opcodes.ALOAD, 0))
+        slot = 1
+      }
+      for (t in Type.getArgumentTypes(mn.desc)) {
+        add(VarInsnNode(t.getOpcode(Opcodes.ILOAD), slot))
+        slot += t.size
+      }
+      add(
+        MethodInsnNode(
+          if (isStatic) Opcodes.INVOKESTATIC else Opcodes.INVOKESPECIAL,
+          internalName,
+          twin.name,
+          twin.desc,
+          false,
+        ),
+      )
+      add(InsnNode(Type.getReturnType(mn.desc).getOpcode(Opcodes.IRETURN)))
+    }
+    mn.instructions.insert(guard)
+    mn.instructions.add(fallback)
+  }
+
+  /** JVM descriptor of `@JvmStatic Interpreter.dispatchReady(internalName: String): Boolean`. */
+  private const val DISPATCH_READY_DESC = "(Ljava/lang/String;)Z"
+
+  /**
+   * `true` when the `Interpreter` class in [interpreterClassBytes] declares the static `dispatchReady(String)Z` that
+   * [rewriteMethodBodiesToDispatch]'s guard calls. A runtime older than 2.4.0 lacks it, and a guard calling it there
+   * would fail with `NoSuchMethodError` on the first coroutine.
+   */
+  fun declaresDispatchReady(interpreterClassBytes: ByteArray): Boolean {
+    val cn = ClassNode().also { ClassReader(interpreterClassBytes).accept(it, ClassReader.SKIP_CODE) }
+    return cn.methods.any {
+      it.name == "dispatchReady" && it.desc == DISPATCH_READY_DESC && (it.access and Opcodes.ACC_STATIC) != 0
+    }
   }
 
   /** Replaces [mn]'s body with the `Interpreter.dispatch` call [rewriteMethodBodiesToDispatch] describes. */

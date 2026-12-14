@@ -170,10 +170,12 @@ public class InterpreterDispatcher(
    * descriptor, so the call site paints nothing for this frame (for a hoisted Compose lambda the
    * return type is `Unit`, so the caller finishes normally).
    *
-   * Only a stub with no compiled body to fall back to gets here: a rewritten method asks [Interpreter.dispatchReady]
-   * first ([serves]), but a hoisted `ComposableSingletons$<File>Kt` lambda and a coroutine shim dispatch
-   * unconditionally. A class can be missing when the build rewrote a body into a dispatch stub but did not package
-   * the class's bytes, or when a module's baseline is not in this process.
+   * Only a stub with no compiled body to fall back to gets here: a rewritten method and a coroutine shim ask
+   * [Interpreter.dispatchReady] first ([serves]), but a hoisted `ComposableSingletons$<File>Kt` lambda dispatches
+   * unconditionally, and so does a coroutine shim built without its compiled body
+   * (`-Photswan.keepCoroutineCompiledBodies=false`, or a runtime older than `dispatchReady` at build time). A class can
+   * be missing when the build rewrote a body into a dispatch stub but did not package the class's bytes, or when a
+   * module's baseline is not in this process.
    */
   private fun missingClassFallback(internalName: String, nameAndDesc: String, args: Array<Any?>): Any? {
     // Generated and bootstrap code (Koin KSP, Dagger/Hilt, Circuit, androidx-startup) gets a dispatch
@@ -187,8 +189,8 @@ public class InterpreterDispatcher(
     HotLog.w(
       TAG,
       "InterpreterDispatcher: class '$internalName' is in no interpreter baseline of ${baselineHome(onArt)}, so " +
-        "'$nameAndDesc' did NOT run and returned a type default (a coroutine or a hoisted composable lambda has no " +
-        "compiled body to fall back to). " + missingBaselineRemedy(onArt),
+        "'$nameAndDesc' did NOT run and returned a type default (a hoisted composable lambda, or a coroutine built " +
+        "without its compiled body, has nothing to fall back to). " + missingBaselineRemedy(onArt),
     )
     return defaultForReturnType(nameAndDesc)
   }

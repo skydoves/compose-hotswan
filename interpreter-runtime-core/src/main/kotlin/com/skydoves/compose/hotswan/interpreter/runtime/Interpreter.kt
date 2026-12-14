@@ -82,7 +82,7 @@ public object Interpreter {
   /**
    * Whether [dispatch] can run a method of [internalName], bootstrapping a dispatcher if none is published yet. A
    * rewritten method asks this first and calls its compiled body (a private twin the compiler plugin keeps) when
-   * the answer is false.
+   * the answer is false; so does a coroutine shim, whose twin the Gradle plugin keeps.
    *
    * False where nothing can publish a dispatcher: Android Studio's Compose Preview renders through layoutlib with
    * no app and no baseline on its classpath (#30), and a plain JVM without the packaged baseline is
@@ -95,8 +95,9 @@ public object Interpreter {
    *
    * Also false on a device before Android publishes the Application, while its constructor and `attachBaseContext`
    * run ([applicationPublished]): nothing can start a dispatcher there yet, so no bootstrap is tried and nothing is
-   * remembered (#75). A coroutine shim does not ask this, so a coroutine written in the Application
-   * still fails there.
+   * remembered (#75). That covers a coroutine started there too, such as a `launch { }` in the
+   * Application's constructor: its first steps run as compiled, and once the app is published it resumes through
+   * the interpreter.
    *
    * Where the process was built to hot reload, the bootstrap's error propagates as it always has, because
    * running compiled there would hide a broken setup behind an app that simply never reloads: on a device

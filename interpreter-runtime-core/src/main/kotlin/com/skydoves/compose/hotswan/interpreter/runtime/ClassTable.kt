@@ -143,6 +143,10 @@ public class ClassTable {
     return parsed
   }
 
+  /** The APK's method [nameAndDesc] of [internalName], or `null` (see [baselineMethods]). */
+  internal fun baselineMethod(internalName: String, nameAndDesc: String): MethodNode? =
+    baselineMethods(internalName)[nameAndDesc]
+
   /** Classes whose baseline read failed at least once: each is logged on its first failure only. */
   private val baselineReadFailures: MutableSet<String> = ConcurrentHashMap.newKeySet()
 

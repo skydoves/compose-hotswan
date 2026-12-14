@@ -50,9 +50,10 @@ import java.util.zip.Deflater
  *     with no matching owner is kept.
  *  2. Substitutes coroutine-impl subclasses with their shim-rewritten versions. When [coroutineShimDir]
  *     ([SuspendLambdaShimRewriteTask]'s `rewrittenOutputDir`) holds a `<internalName>.class`, that copy (whose
- *     `invokeSuspend`/`create`/`invoke` bodies dispatch through `Interpreter.dispatch`) replaces the original in
- *     the APK. The original state machine is what the runtime registers in its `ClassTable`, so the coroutine
- *     resumes through the interpreter and the lambda is hot-reloadable.
+ *     `invokeSuspend`/`create`/`invoke` bodies dispatch through `Interpreter.dispatch`, and run the compiled body
+ *     the copy keeps where no dispatcher serves the class) replaces the original in the APK. The original state
+ *     machine is what the runtime registers in its `ClassTable`, so the coroutine resumes through the interpreter
+ *     and the lambda is hot-reloadable.
  *  3. Rewrites the hoisted `@Composable` lambda bodies of `ComposableSingletons$<File>Kt` to dispatch stubs.
  *
  * `_INTERP`-nested classes with a real ART superclass are renamed and kept instead of stripped (see `consider`).

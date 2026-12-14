@@ -131,6 +131,29 @@ class ShimResumeBodyTest {
     assertEquals("a coroutine started after the swap runs the new one", "new", d.resume(ShimCoroutineStandIn()))
   }
 
+  // #75: before the Application is published the shim runs its compiled body, so a coroutine launched
+  // there is built and started by the APK's code, never by the interpreter. It is on the installed state machine.
+  @Test
+  fun `a coroutine the compiled body started resumes on the installed machine when a swap lands first`() {
+    val installed = shim("ticker")
+    val d = InterpreterDispatcher(
+      ClassTable().apply {
+        setArtClassProbe { _ -> false }
+        setBaselineBytesProbe { name -> installed.takeIf { name == SHIM } }
+      },
+      ReflectionArtBridge(javaClass.classLoader!!),
+    ).also {
+      it.register(installed)
+      it.register(factory())
+    }
+    val startedCompiled = ShimCoroutineStandIn()
+    // `launch { println("new") }` inserted above it, pushed before its first resume through the interpreter.
+    d.register(shim("new", states = 1))
+    assertEquals("the coroutine resumes on the machine that wrote its label", "ticker", d.resume(startedCompiled))
+    val createdNow = d.dispatch(FACTORY, "create()Ljava/lang/Object;", arrayOf())!!
+    assertEquals("a coroutine the interpreter builds after the swap runs the new one", "new", d.resume(createdNow))
+  }
+
   @Test
   fun `a coroutine keeps the machine that created it even when a swap lands before its first resume`() {
     val d = dispatcher(shim("ticker"))

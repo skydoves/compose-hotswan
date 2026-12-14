@@ -58,6 +58,11 @@ dependencies {
 // may use (`kotlin-consumer-ceiling`), each in its own process with its own Compose plugin, and checks
 // `ClassFileAsmUtils.hoistedLambdaBodyMethods` against what the compiler really emitted. The body names come from
 // the Compose plugin and changed in Kotlin 2.5; a missed body renders stale with no message.
+// `CoroutineShimCompiledBodyTest` compiles its coroutine shapes with the oldest Kotlin a consumer may use too.
+val hoistedShapeFloorCompiler: Configuration by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+}
 val hoistedShapeCatalogCompiler: Configuration by configurations.creating {
   isCanBeConsumed = false
   isCanBeResolved = true
@@ -84,6 +89,9 @@ val hoistedShapeComposeRuntime: Configuration by configurations.creating {
 dependencies {
   val catalog = libs.versions.kotlin.asProvider().get()
   val ceiling = libs.versions.kotlin.consumer.ceiling.get()
+  val floor = libs.versions.kotlin.consumer.floor.get()
+  hoistedShapeFloorCompiler("org.jetbrains.kotlin:kotlin-compiler-embeddable:$floor")
+  hoistedShapeFloorCompiler("org.jetbrains.kotlin:kotlin-stdlib:$floor")
   hoistedShapeCatalogCompiler("org.jetbrains.kotlin:kotlin-compiler-embeddable:$catalog")
   hoistedShapeCatalogCompiler("org.jetbrains.kotlin:kotlin-stdlib:$catalog")
   hoistedShapeCeilingCompiler("org.jetbrains.kotlin:kotlin-compiler-embeddable:$ceiling")
@@ -155,6 +163,7 @@ sourceSets {
 // UP-TO-DATE after one of them changes and the tests silently stop checking anything.
 tasks.named<Test>("test") {
   val hoistedShape = mapOf(
+    "floorCompiler" to hoistedShapeFloorCompiler,
     "catalogCompiler" to hoistedShapeCatalogCompiler,
     "ceilingCompiler" to hoistedShapeCeilingCompiler,
     "catalogCompose" to hoistedShapeCatalogCompose,
@@ -164,10 +173,16 @@ tasks.named<Test>("test") {
   hoistedShape.forEach { (name, files) -> inputs.files(files).withPropertyName("hoistedShape.$name") }
   val ceilingVersion = libs.versions.kotlin.consumer.ceiling.get()
   inputs.property("hoistedShape.ceilingVersion", ceilingVersion)
+  val lineVersions = mapOf(
+    "floorVersion" to libs.versions.kotlin.consumer.floor.get(),
+    "catalogVersion" to libs.versions.kotlin.asProvider().get(),
+  )
+  lineVersions.forEach { (name, version) -> inputs.property("hoistedShape.$name", version) }
   jvmArgumentProviders.add(
     CommandLineArgumentProvider {
       hoistedShape.map { (name, files) -> "-Dhotswan.test.hoistedShape.$name=${files.asPath}" } +
-        "-Dhotswan.test.hoistedShape.ceilingVersion=$ceilingVersion"
+        "-Dhotswan.test.hoistedShape.ceilingVersion=$ceilingVersion" +
+        lineVersions.map { (name, version) -> "-Dhotswan.test.hoistedShape.$name=$version" }
     },
   )
 

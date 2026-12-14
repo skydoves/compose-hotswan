@@ -177,7 +177,8 @@ plugins {
 ```
 
 Keep the root `apply false` declaration above: the settings plugin applies the plugin it declares.
-Without the settings plugin, an isolated-projects build prints a warning with this line.
+Without the settings plugin, an isolated-projects build prints a warning with this line. Options for
+every module go in `gradle.properties`, as [Multi-module projects](#multi-module-projects) shows.
 
 ### 3. Run and reload
 
@@ -256,7 +257,8 @@ project, so change them only when debugging an iOS reload:
 Every boolean option except `strictManifestLint` can also be set for a single run with a Gradle
 property named `hotswan.` plus the option name, for example
 `./gradlew assembleDebug -Photswan.literalPatching=false`. A value set in the build file wins over the
-property.
+property. `hotswan.excludePatterns` takes a comma-separated list of `exclude(...)` patterns that every
+module's list starts from, for example `hotswan.excludePatterns=com.example.storage.**,com.example.legacy.*`.
 
 The `hotSwanCompiler` block applies only to the module whose build file contains it. The plugin also
 applies itself to the Compose library modules of your build, and those use the defaults, so an
@@ -269,6 +271,42 @@ The `preview { }` block inside `hotSwanCompiler` configures `captureAllPreviews`
 (default `.hotswan/preview-captures`), `renderDelayMs` (default `2500`), `sdkModeEnabled` (default
 `false`) and `demoMode` (default `true`). The preview runner itself needs
 `debugImplementation("com.github.skydoves.compose.hotswan:preview:<version>")`.
+
+### Multi-module projects
+
+Write the `hotSwanCompiler` block in the module you applied HotSwan to. Every Compose module HotSwan
+reaches from there follows its `exclude(...)` patterns and `instrumentObjects`, the options that
+decide which classes are instrumented, also a module that applies HotSwan itself. In a module's own
+block, `exclude(...)` adds patterns and `instrumentObjects` overrides the inherited value. The other
+options, `debugOnly` included, apply to the module that sets them; the boolean ones take the Gradle
+property above, which sets every module. With more than one app module, for example an Android app and the module that
+owns the iOS framework, the libraries follow the one Gradle configures first, so put the settings
+they share in `gradle.properties`.
+
+To configure every module from the root build script instead:
+
+```kotlin
+// build.gradle.kts (root)
+subprojects {
+  plugins.withId("com.github.skydoves.compose.hotswan.compiler") {
+    extensions.configure<com.skydoves.compose.hotswan.interpreter.compiler.gradle.InterpreterExtension> {
+      exclude("com.example.storage.**")
+    }
+  }
+}
+```
+
+With [Gradle isolated projects](#gradle-isolated-projects), one module cannot read another's
+settings and a root `subprojects { }` block is not allowed, so put these options in
+`gradle.properties`, which every module reads:
+
+```properties
+hotswan.excludePatterns=com.example.storage.**
+hotswan.instrumentObjects=false
+```
+
+In that setup the module you applied HotSwan to warns when its own block sets one of these options,
+and names the line to add.
 
 ## Requirements
 

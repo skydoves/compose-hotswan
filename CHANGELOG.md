@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- **A component sized with `width(IntrinsicSize.Max)` around a `ConstraintLayout` measures its content
+  again.** An outlined button built this way rendered at its minimum width, with its label wrapping a
+  few letters per line. `ConstraintLayout { }` is inline, so its measure policy is compiled into the
+  calling module; the library compiles that policy with only `measure`, leaving the intrinsic
+  measurements to `MeasurePolicy`'s default methods. HotSwan answered an interface default that an
+  interpreted object does not override with its return type's default value, so the layout reported a
+  max intrinsic width of 0. Such a default now runs its own body, as it does without HotSwan.
 - **iOS instant and delta reloads work in a multi-module app that uses Koin Annotations.** Every
   reload was refused with "declared in more than one module: [org.koin.ksp.generated.module]".
   Koin's KSP declares `val <X>Module.module` in the package `org.koin.ksp.generated` in each module
@@ -15,8 +22,18 @@
   app crashed at launch with "Interpreter.dispatch called before the runtime was initialized": the
   call reached an instrumented class before Android publishes the Application, so HotSwan could not
   start yet. A function or method that runs that early now runs as compiled, and HotSwan starts as
-  usual afterwards. A coroutine written in the Application class itself has no compiled code to fall
-  back to, so starting it there still fails this way; start it from `onCreate`.
+  usual afterwards.
+- **A coroutine started in the Application constructor or `attachBaseContext` no longer crashes the
+  app at launch.** A `launch { }` written there failed with the same "Interpreter.dispatch called
+  before the runtime was initialized": HotSwan rewrites each coroutine class to run through the
+  interpreter, and the rewritten class kept no compiled code to run before HotSwan can start. It now
+  keeps it, and runs it wherever the interpreter cannot run the class yet; once HotSwan has started,
+  the coroutine continues through the interpreter, so editing it still hot-reloads. The same applies
+  in a local unit test to a coroutine of a class that no interpreter baseline holds, which returned a
+  default value and failed with a `NullPointerException`. `-Photswan.keepCoroutineCompiledBodies=false`
+  restores the previous classes. This needs the `interpreter-runtime` of this release, which the
+  plugin adds; with one older than 2.4.0 declared instead, the coroutine classes stay as they were
+  and the build says why.
 - **`when` type checks compiled with Kotlin 2.4+ and JDK 21 no longer crash in the interpreter.**
   With `jvmTarget` 21, Kotlin 2.4 compiles `when` type checks to `INVOKEDYNAMIC` calls against
   `java.lang.runtime.SwitchBootstraps.typeSwitch`, which `StackInterpreter.invokeDynamic` rejected
@@ -78,8 +95,8 @@
   kotlin.String", and its coroutines failed with a `NullPointerException`. HotSwan put only the
   module's own interpreter baseline on its test classpath, not those of its libraries. A module's
   unit tests now get the baseline of every library on their classpath, as the app does. Where a
-  class is still in no baseline, a function or method of it runs as compiled instead of returning a
-  default value; coroutines and hoisted composable lambdas have no compiled code to fall back to.
+  class is still in no baseline, a function, method or coroutine of it runs as compiled instead of
+  returning a default value; hoisted composable lambdas have no compiled code to fall back to.
   Off a device, the warning about such a class names the classpath rather than an APK.
 - **A large app no longer runs out of memory at launch.** At startup HotSwan parsed every class of
   the app's interpreter baseline and kept the parsed copy, five to six times the size of the class
@@ -93,6 +110,18 @@
   still take half of its heap limit, HotSwan logs a warning that names the remedy
   (`android:largeHeap="true"`) before memory runs out. `adb shell setprop debug.hotswan.lazyBaseline
   false`, then a restart, parses every class at launch as before.
+- **`hotSwanCompiler { exclude(...) }` in the app module reaches the libraries HotSwan applies itself
+  to.** With HotSwan applied only to `:app`, an `exclude` there had no effect on the Compose library
+  modules it applies itself to: each got its own `hotSwanCompiler` settings with default values, and
+  its classes were instrumented anyway. Every Compose module HotSwan reaches from the app module now
+  follows its `exclude(...)` patterns and `instrumentObjects`, whichever way HotSwan was applied to
+  that module. A module's own block adds patterns and overrides `instrumentObjects`. `debugOnly` and
+  the other options still apply to the module that sets them. Under Gradle isolated projects one
+  module cannot read another's settings, so put the patterns in `gradle.properties` as
+  `hotswan.excludePatterns=com.example.storage.**`, a new comma-separated property every module
+  reads; there the app module warns when its block sets one of these options. The README also
+  shows how to configure every module from the root build script, through the public
+  `InterpreterExtension` type.
 - **An app compiled for Java 25 starts again.** With the app's classes compiled for Java 25
   (`jvmToolchain(25)`, or `targetCompatibility` 25), the app crashed at launch with
   "java.lang.IllegalArgumentException: Unsupported class file major version 69", reported as "Unable

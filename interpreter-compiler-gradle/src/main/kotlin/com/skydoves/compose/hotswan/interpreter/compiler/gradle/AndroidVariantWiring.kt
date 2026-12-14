@@ -229,9 +229,10 @@ internal object AndroidVariantWiring {
       // runtime's host-JVM self-bootstrap works with no consumer setup.
       //
       // The tests load the instrumented classes of every library this module depends on as well, so their baselines
-      // are merged in, as the app's APK merges them (#64). Without them a library's coroutines and
-      // hoisted composable lambdas, which have no compiled body to fall back to, ran as type defaults. One merged
-      // directory with one index, because the java-res merge keeps a single `hotswan-v2/classes.index`.
+      // are merged in, as the app's APK merges them (#64). Without them a library's hoisted composable
+      // lambdas, which have no compiled body to fall back to, ran as type defaults, and its classes ran as compiled
+      // without hot reload. One merged directory with one index, because the java-res merge keeps a single
+      // `hotswan-v2/classes.index`.
       if (variant !is ApplicationVariant) {
         CrossModuleArtifacts.publishUnitTestBaseline(project, variant.name, packageAssetsTask)
       }

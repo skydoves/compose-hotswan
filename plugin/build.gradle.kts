@@ -90,6 +90,24 @@ intellijPlatform {
     // heading stops naming `VERSION_NAME`. `patchPluginXml` writes `<change-notes>` from here, so plugin.xml
     // carries no copy.
     changeNotes = """
+      <h3>2.4.2</h3>
+      <p>2.4.2 fixes the build failures, launch crashes and wrong results reported on 2.4.1.</p>
+      <ul>
+      <li><b>Update the IDE plugin and the Gradle plugin together,</b> then run your app once before your first
+      save. With Gradle isolated projects, update the settings plugin too.</li>
+      <li><b>Fixed build failures:</b> custom build types other than <code>debug</code>, every debuggable build
+      type now gets hot reload, product flavors with "test" in their name, Kotlin Multiplatform modules using
+      SKIE, indexing the result of a composable call, and host tests of Compose Multiplatform libraries.</li>
+      <li><b>Fixed crashes:</b> apps compiled for Java 25, <code>when</code> type checks from Kotlin 2.4 and newer
+      on JDK 21, code and coroutines that run before the Application starts, out of memory at launch in large
+      apps, and anonymous objects a library calls back.</li>
+      <li><b>Fixed wrong results:</b> a <code>ConstraintLayout</code> inside <code>IntrinsicSize.Max</code>, a missing
+      class turned into <code>null</code>, local unit tests calling library code, and an
+      <code>exclude(...)</code> in the app module now reaches its libraries.</li>
+      <li><b>iOS:</b> instant reload works with Koin Annotations in a multi-module app.</li>
+      <li><b>In the IDE:</b> reloads go to the module that applies HotSwan, and the launcher activity is read
+      from the manifest correctly.</li>
+      </ul>
       <h3>2.4.1</h3>
       <p>2.4.1 adds <code>hotswan setup</code>, which applies the HotSwan Gradle plugin to your project for you, and
       fixes the build failures, crashes and wrong reload results reported on 2.4.0.</p>

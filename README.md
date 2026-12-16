@@ -128,7 +128,7 @@ Add the plugin to your version catalog:
 ```toml
 # gradle/libs.versions.toml
 [plugins]
-hotswan-compiler = { id = "com.github.skydoves.compose.hotswan.compiler", version = "2.4.1" }
+hotswan-compiler = { id = "com.github.skydoves.compose.hotswan.compiler", version = "2.4.2" }
 ```
 
 Register it in the root build script without applying it:
@@ -172,7 +172,7 @@ plugin:
 ```kotlin
 // settings.gradle.kts
 plugins {
-  id("com.github.skydoves.compose.hotswan.settings") version "2.4.1"
+  id("com.github.skydoves.compose.hotswan.settings") version "2.4.2"
 }
 ```
 

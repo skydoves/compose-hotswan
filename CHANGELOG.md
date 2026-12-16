@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 2.4.2
+
+2.4.2 fixes the build failures, launch crashes and wrong results reported on 2.4.1: custom and
+debuggable build types, apps compiled for Java 25, `when` type checks from Kotlin 2.4 and newer on
+JDK 21, code and coroutines that run before the Application starts, out-of-memory crashes at launch
+in large apps, local unit tests that call library code, and iOS instant reload with Koin Annotations.
+
+### Upgrading
+
+- **Update the IDE plugin and the Gradle plugin together, then run your app once before your first
+  save.** With Gradle isolated projects, update the settings plugin to the same version too. As since
+  2.2.0, a structural save into an app another HotSwan version built is refused before anything is
+  applied, with a message saying to run the app once.
+- **On an iOS simulator, the first instant reload after updating may run as a full reload once** if
+  the app was installed by an earlier HotSwan version; later sessions are instant again, and
+  rebuilding and reinstalling the app removes even that one.
 
 ### Fixed
 

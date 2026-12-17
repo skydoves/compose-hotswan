@@ -50,7 +50,11 @@ class HotSwanSettings : PersistentStateComponent<HotSwanSettings> {
   /** Application ID (from build.gradle) for adb commands. Auto-detected if empty. */
   var appPackageName: String = ""
 
-  /** Main activity name for restart. Auto-detected if empty. */
+  /**
+   * The launcher activity found in the app module's own manifest. Auto-detected if empty. Launches and restarts do
+   * not use it: they start the first launcher the device lists (`device.LauncherActivity`), since the launcher may be
+   * declared in a library module.
+   */
   var mainActivity: String = ""
 
   /**

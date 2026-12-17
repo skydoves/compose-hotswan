@@ -1,5 +1,71 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **`iosEnabled = false` builds a module's iOS (Kotlin/Native) targets as they are without HotSwan,
+  while Android and Desktop keep reloading.** HotSwan reaches the Kotlin Multiplatform libraries of
+  your app module, and on their iOS targets it added its iOS runtime, compiler passes, reload tasks and
+  Xcode build hooks, so an iOS framework with nothing to hot reload grew by megabytes. `dispatchRewriteEnabled = false`
+  turned Android off as well. Set `hotSwanCompiler { iosEnabled.set(false) }` in the module you apply
+  HotSwan to (the modules it reaches follow it, and a module's own block overrides), or
+  `hotswan.iosEnabled=false` in `gradle.properties`, the route under Gradle isolated projects. Each
+  iOS framework is then built as it is without HotSwan. The IDE leaves such a module out of a save's
+  iOS reload and says so once, and asking Gradle for its iOS reload task fails with a message naming
+  the option.
+
+### Fixed
+
+- **Local unit tests run your code as compiled, so MockK mocks and Robolectric tests behave as they do without
+  HotSwan.** HotSwan put a module's interpreter baseline on its local unit-test classpath, and since 2.4.2 those of its
+  libraries too, so `test<Variant>UnitTest` ran most calls between your classes in HotSwan's interpreter. The
+  interpreter runs the class bytes the build packaged, so it bypasses anything that changes the loaded classes at run
+  time: a MockK inline mock of a final class (`mockk<Repository> { every { value() } returns "stub" }`) ran the real
+  `value()` when another class called it, and failed with `NullPointerException: invoke
+  kotlin/jvm/functions/Function0.invoke()Ljava/lang/Object; on null receiver`. Under Robolectric HotSwan also started
+  from its startup initializer over the app's merged assets, and a unit test opened a reload socket. Unit tests have
+  nothing to hot reload, so their classpath no longer carries a baseline, HotSwan does not start under Robolectric, and
+  every instrumented call runs its compiled code. A hoisted composable lambda (a `@Composable {}` content lambda that
+  captures nothing, which Compose moves into `ComposableSingletons$<File>Kt`) had no compiled code to run outside the
+  interpreter; it now keeps its compiled body behind the same check as every other function HotSwan rewrites, so it
+  renders in a unit test. On a device it still runs in the interpreter and hot-reloads as before, and the baseline and
+  the classes a reload pushes are unchanged; a holder missing from a broken install now runs as compiled instead of
+  painting nothing. `-Photswan.unitTestBaseline=true` puts the baseline back on the unit-test classpath and interprets
+  the tests as before. Instrumented tests on a device (`androidTest`) still run the app's code in the interpreter, so an
+  inline mock of an app class is bypassed there the same way.
+- **A method overridden in a class HotSwan does not interpret runs that override when interpreted code
+  calls it.** On a device, a call from interpreted code to an object whose class runs compiled (a
+  nested or anonymous class, a class excluded with `hotSwanCompiler { exclude(...) }`, generated Java,
+  or a class in a module built without HotSwan) ran the method of the class the call names whenever
+  HotSwan interprets that class, so an override that exists only as compiled code was skipped. The
+  interpreter now goes from the object's class up and runs the first class that overrides the method:
+  interpreted if HotSwan interprets it, compiled otherwise. `adb shell setprop
+  debug.hotswan.compiledOverrides false`, then a restart, brings back the previous dispatch. Local unit
+  tests reach this only with `-Photswan.unitTestBaseline=true` (see above), where the system property
+  `hotswan.compiledOverrides=false` does the same.
+- **`hotswan run` and `hotswan reload --restart` start your app, not LeakCanary.** A debug build with
+  a second launcher activity, which LeakCanary and other debug tools add, opened that tool's screen
+  in some runs, and on an emulator without hardware keys nothing at all ("SYS_KEYS has no physical
+  keys"). With two launchers `resolve-activity` answers with the system chooser, and the CLI then
+  fell back to `monkey`, which picks one of them at random and needs hardware keys. The CLI now
+  starts the first launcher activity the device lists for the app: the first enabled one in the
+  merged manifest, where the app's own entries come before those merged in from libraries (one
+  whose filter also has the DEFAULT category is listed first, and Android Studio prefers it too). An
+  Android TV app with only a `LEANBACK_LAUNCHER` activity starts that one. `hotswan run --activity
+  <class>` (a fully qualified class name, or `.Name` relative to the application ID) starts another
+  one; once it starts it is remembered for the app,
+  also by `reload --restart`, and `--activity=` forgets it. `hotswan run --json` reports the
+  activity it started.
+
+### In the IDE
+
+- **The IDE starts your app, not LeakCanary, when it restarts the app for `RESTART_REQUIRED` and
+  after `hotswan_build_and_install`.** The restart used `monkey`, with the same random pick, and the
+  relaunch after the install took the system chooser's name for the app's launcher activity, so it
+  opened the chooser instead of the app. Both now pick the activity the way the CLI does, an Android
+  TV app's `LEANBACK_LAUNCHER` activity included, and say so in the log when the device lists none.
+
 ## 2.4.2
 
 2.4.2 fixes the build failures, launch crashes and wrong results reported on 2.4.1: custom and

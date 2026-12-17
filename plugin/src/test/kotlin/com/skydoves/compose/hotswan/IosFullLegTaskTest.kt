@@ -110,15 +110,15 @@ class IosFullLegTaskTest {
     assertTrue("…and records Gradle's answer to it", phase2.contains("recordIosArm64ProbeOutcomes(iosFullProbedModules, iosFull, log)"))
     assertTrue(
       "a phase 2 with no task is refused",
-      src.contains("return iosOutcomeWithoutFullLeg(phase1, iosFullLegCannotRunReason(iosFullRouting, instantTried = true))"),
+      src.contains("return iosOutcomeWithoutFullLeg(phase1, iosFullLegCannotRunReason(iosFullRouting, instantTried = true, iosOff = iosOffModules))"),
     )
     assertTrue(
       "…and so is a withheld instant reload beside another leg",
-      src.contains("return iosOutcomeWithoutFullLeg(phase1, iosFullLegCannotRunReason(iosFullRouting, instantTried = false))"),
+      src.contains("return iosOutcomeWithoutFullLeg(phase1, iosFullLegCannotRunReason(iosFullRouting, instantTried = false, iosOff = iosOffModules))"),
     )
     assertTrue(
       "…and a pure-iOS save with nothing to run says why",
-      src.contains("false, 0, iosFullLegCannotRunReason(iosFullRouting, instantTried = false),"),
+      src.contains("false, 0, iosFullLegCannotRunReason(iosFullRouting, instantTried = false, iosOff = iosOffModules),"),
     )
   }
 

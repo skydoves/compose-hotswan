@@ -562,6 +562,15 @@ tasks.withType<Test>().configureEach {
     ),
   ).withPropertyName("protocolMirrorSources").withPathSensitivity(PathSensitivity.RELATIVE)
 
+  // `IosDisabledRefusalTest` renders the Gradle plugin's `iosEnabled = false` refusal from this source, so a reworded
+  // refusal re-runs the test that proves the IDE still recognises it.
+  inputs.file(
+    rootProject.layout.projectDirectory.file(
+      "interpreter-compiler-gradle/src/main/kotlin/com/skydoves/compose/hotswan/interpreter/" +
+        "compiler/gradle/InterpreterCompilerGradlePlugin.kt",
+    ),
+  ).withPropertyName("iosDisabledRefusalSource").withPathSensitivity(PathSensitivity.RELATIVE)
+
   // The Kotlin/Native side is a tree rather than named files, so a new handler is covered as soon as it
   // lands. `build/` is excluded so generated output never invalidates the suite.
   inputs.files(

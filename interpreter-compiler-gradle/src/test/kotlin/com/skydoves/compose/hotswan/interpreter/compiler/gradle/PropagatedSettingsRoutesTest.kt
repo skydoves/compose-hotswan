@@ -54,6 +54,8 @@ class PropagatedSettingsRoutesTest {
       seededExcludePatterns = listOf("com.example.seed.**"),
       instrumentObjects = false,
       seededInstrumentObjects = true,
+      iosEnabled = false,
+      seededIosEnabled = true,
     )!!
     assertTrue(w, w.contains(":app's hotSwanCompiler { } applies to :app only"))
     assertTrue(
@@ -61,6 +63,7 @@ class PropagatedSettingsRoutesTest {
       w.contains("`hotswan.excludePatterns=com.example.seed.**,com.example.storage.**`"),
     )
     assertTrue(w, w.contains("`hotswan.instrumentObjects=false`"))
+    assertTrue("#90: an app turning iOS off names the line the other modules read: $w", w.contains("`hotswan.iosEnabled=false`"))
     assertFalse("debugOnly does not follow the app anywhere, so it is not named: $w", w.contains("debugOnly"))
   }
 
@@ -72,8 +75,11 @@ class PropagatedSettingsRoutesTest {
       seededExcludePatterns = emptyList(),
       instrumentObjects = true,
       seededInstrumentObjects = true,
+      iosEnabled = false,
+      seededIosEnabled = false,
     )!!
     assertFalse(w, w.contains("instrumentObjects"))
+    assertFalse("the property already turns iOS off everywhere: $w", w.contains("iosEnabled"))
   }
 
   @Test
@@ -85,6 +91,8 @@ class PropagatedSettingsRoutesTest {
         seededExcludePatterns = listOf("com.example.seed.**"),
         instrumentObjects = false,
         seededInstrumentObjects = false,
+        iosEnabled = true,
+        seededIosEnabled = true,
       ),
     )
   }

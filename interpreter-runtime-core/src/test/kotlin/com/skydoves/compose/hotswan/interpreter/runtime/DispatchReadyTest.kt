@@ -250,14 +250,30 @@ class DispatchReadyTest {
     assertTrue("a miss is never cached as an answer", Interpreter.dispatchReady("com/example/Pushed"))
   }
 
+  // Issue #88: a local unit test carries no baseline, so this is the path every instrumented call there takes. It is the
+  // expected state, so it says so once, as information, without a stack trace.
   @Test fun `off a device with nothing to bootstrap the answer is false and stays false`() {
-    assertFalse(Interpreter.dispatchReadyOn("com/example/Preview", onArt = false))
+    val logs = logsOf { assertFalse(Interpreter.dispatchReadyOn("com/example/Preview", onArt = false)) }
     assertNull("nothing may be published", Interpreter.active)
+    assertEquals(logs.toString(), 1, logs.size)
+    assertTrue(logs.single(), logs.single().startsWith("I ") && logs.single().contains("runs as compiled"))
 
     // Remembered: a baseline that appears later is not picked up by a retry, only by an explicit install.
     thread.contextClassLoader = baselineLoader("com/example/Late", 5)
     assertFalse(Interpreter.dispatchReadyOn("com/example/Late", onArt = false))
     assertNull(Interpreter.active)
+  }
+
+  // Issue #88: Robolectric runs the Android shell off a device over the app's merged assets, which hold the baseline. The
+  // shell may start only where the build put a baseline on the classpath, as `-Photswan.unitTestBaseline=true` does.
+  @Test fun `a shell serves its packaged baseline on a device, and off one only where the classpath carries a baseline`() {
+    assertTrue("a device always serves", Interpreter.servesPackagedBaselineOn(onArt = true, classLoader = null))
+    assertFalse("no loader, nothing to read", Interpreter.servesPackagedBaselineOn(onArt = false, classLoader = null))
+    assertFalse(Interpreter.servesPackagedBaselineOn(onArt = false, classLoader = MapClassLoader(emptyMap())))
+    assertTrue(
+      "positive control: a classpath index lets it serve",
+      Interpreter.servesPackagedBaselineOn(onArt = false, classLoader = baselineLoader("com/example/UnitTest", 1)),
+    )
   }
 
   @Test fun `a dispatcher published after a failed bootstrap still wins`() {

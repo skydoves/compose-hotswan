@@ -225,10 +225,19 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
         |`claude mcp add hotswan-cli -- hotswan mcp` (the name `hotswan` is the IDE plugin's server).
       """.trimMargin(),
       "run" to """
-        |hotswan run [--module :app] [--variant debug] [--no-build] [--journey <name>]
+        |hotswan run [--module :app] [--variant debug] [--no-build] [--journey <name>] [--activity <class>]
         |
         |Builds and installs the app module (installDebug), launches it, and waits until its HotSwan server
         |answers. Use it first, and whenever a reload says RESTART_REQUIRED.
+        |
+        |It starts the app's first launcher activity in its merged manifest (one whose filter also has the
+        |DEFAULT category comes first), which is the app's own when a debug tool such as LeakCanary adds
+        |another launcher; a TV app with no LAUNCHER activity starts its first LEANBACK_LAUNCHER one.
+        |
+        |--activity <class> starts that activity instead. <class> is a fully qualified class name
+        |(com.example.ui.MainActivity), or .Name relative to the application ID, not the namespace: with
+        |applicationIdSuffix ".debug", .MainActivity is com.example.debug.MainActivity. Once it starts it
+        |is remembered for the app, also by `reload --restart`, and --activity= forgets it.
       """.trimMargin(),
       "screenshot" to """
         |hotswan screenshot [-o file.png] [--max-width 720 | --full] [--target ios --udid <UDID>]

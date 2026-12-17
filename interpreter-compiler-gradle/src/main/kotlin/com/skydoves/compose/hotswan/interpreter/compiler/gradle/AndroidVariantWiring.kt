@@ -152,6 +152,12 @@ internal object AndroidVariantWiring {
           project.layout.buildDirectory.dir("hotswan-v2/coroutine-shim/$compilationName"),
         )
         task.dependsOn("rewrite${compilationCap}SuspendLambdaShims")
+        // The hoisted lambda bodies keep their compiled code behind the guard the compiler plugin writes, under the
+        // same A/B switch, and only where the runtime this variant compiles against declares the guard.
+        task.keepCompiledBodies.set(
+          project.providers.gradleProperty("hotswan.keepCompiledBodies").map { it.toBoolean() }.orElse(true),
+        )
+        task.compileClasspath.from(variant.compileClasspath)
         task.outputJar.set(
           project.layout.buildDirectory.file("hotswan-v2/transformed-classes/${variant.name}/classes.jar"),
         )
@@ -220,23 +226,27 @@ internal object AndroidVariantWiring {
           }
         }
       }
-      // Local JVM unit tests (`test<Variant>UnitTest`) run the instrumented debug classes on a plain host JVM, with no
-      // Android process and no APK assets. The baseline reaches them as generated java resources of the unit-test
-      // component: AGP carries it onto the test runtime classpath through its own model, which is
-      // configuration-cache-safe and survives AGP's late classpath assignment (a config-time `Test.classpath +=` or an
-      // execution-time mutation is discarded under AGP 9 with the configuration cache). The directory holds `.bytes`
-      // entries (the java-res merge strips `.class` resources) plus the `hotswan-v2/classes.index` sidecar, so the
-      // runtime's host-JVM self-bootstrap works with no consumer setup.
+      // Local JVM unit tests (`test<Variant>UnitTest`) run the instrumented debug classes on a host JVM, with nothing to
+      // hot reload. Without a baseline on their classpath no dispatcher can start there, so every instrumented call
+      // runs its compiled code, as without HotSwan (#88). Interpreting the baseline instead bypassed whatever
+      // changed the loaded classes at run time: a MockK inline mock answered with the real body, and a coverage agent
+      // saw nothing. Robolectric reads the APK's merged assets instead, and the runtime declines those off a device
+      // unless the classpath carries a baseline index (`Interpreter.servesPackagedBaseline`).
       //
-      // The tests load the instrumented classes of every library this module depends on as well, so their baselines
-      // are merged in, as the app's APK merges them (#64). Without them a library's hoisted composable
-      // lambdas, which have no compiled body to fall back to, ran as type defaults, and its classes ran as compiled
-      // without hot reload. One merged directory with one index, because the java-res merge keeps a single
-      // `hotswan-v2/classes.index`.
+      // `-Photswan.unitTestBaseline=true` restores 2.4.2: the baseline reaches the tests as generated java resources of
+      // the unit-test component, which AGP carries onto the test runtime classpath through its own model
+      // (configuration-cache-safe, and it survives AGP's late classpath assignment, where a config-time
+      // `Test.classpath +=` or an execution-time mutation is discarded under AGP 9 with the configuration cache). The
+      // directory holds `.bytes` entries (the java-res merge strips `.class` resources) plus the
+      // `hotswan-v2/classes.index` sidecar the host-JVM self-bootstrap and Robolectric's runtime look for. The tests
+      // load the instrumented classes of every library this module depends on as well, so those baselines are merged
+      // in, as the APK merges them (#64); one merged directory with one index, because the java-res merge
+      // keeps a single `hotswan-v2/classes.index`. A library publishes its baseline either way, so whichever module
+      // asks for it gets it.
       if (variant !is ApplicationVariant) {
         CrossModuleArtifacts.publishUnitTestBaseline(project, variant.name, packageAssetsTask)
       }
-      (variant as? com.android.build.api.variant.HasUnitTest)?.unitTest?.let { unitTest ->
+      (variant as? com.android.build.api.variant.HasUnitTest)?.unitTest?.takeIf { unitTestBaselineRequested(project) }?.let { unitTest ->
         val unitTestBaselineTask = project.tasks.register(
           "package${variantCap}UnitTestInterpBaseline",
           PackageInterpAssetsTask::class.java,
@@ -250,6 +260,13 @@ internal object AndroidVariantWiring {
       }
     }
   }
+
+  /**
+   * `-Photswan.unitTestBaseline=true`: put the interpreter baseline on the local unit tests' classpath, so they interpret
+   * the instrumented classes as 2.4.2 did. Off by default (#88); a kill switch, not a setting users need.
+   */
+  internal fun unitTestBaselineRequested(project: Project): Boolean =
+    project.providers.gradleProperty("hotswan.unitTestBaseline").orNull?.trim()?.toBoolean() == true
 
   /**
    * Checks against the task graph what the requested task names could only guess

@@ -233,7 +233,7 @@ class PropagatedSettingsTest {
     assertTrue(body.contains("val appExtension = appProject.extensions.getByType(InterpreterExtension::class.java)"))
     assertTrue(
       "after the apply branch closes, so a module that applied HotSwan itself follows too: $body",
-      body.contains("propagationApplied += sub.path } followApplier(sub, appExtension) }"),
+      body.contains("propagationApplied += sub.path } followApplier(sub, appExtension) "),
     )
   }
 
@@ -293,7 +293,7 @@ class PropagatedSettingsTest {
       "src/main/kotlin/com/skydoves/compose/hotswan/interpreter/compiler/gradle/InterpreterCompilerGradlePlugin.kt"
 
     /** Options a module propagation reaches takes from the module that propagated. */
-    val FOLLOWS_APP = setOf("excludePatterns", "instrumentObjects")
+    val FOLLOWS_APP = setOf("excludePatterns", "instrumentObjects", "iosEnabled")
 
     /** Boolean options for the module that sets them. */
     val PER_MODULE_FLAGS = setOf(

@@ -19,6 +19,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.project.Project
 import com.skydoves.compose.hotswan.bridge.IosReloadHealthClient
 import com.skydoves.compose.hotswan.device.DeviceBridge
+import com.skydoves.compose.hotswan.device.LauncherActivity
 import com.skydoves.compose.hotswan.device.ProcessWaitOutcome
 import com.skydoves.compose.hotswan.device.awaitProcessOrCancel
 import com.skydoves.compose.hotswan.device.runCommandBounded
@@ -113,6 +114,37 @@ class HotReloadService(private val project: Project) {
    * edited build script.
    */
   private val iosArm64ProbeCache: MutableMap<String, Boolean> = java.util.concurrent.ConcurrentHashMap()
+
+  /**
+   * Modules whose HotSwan iOS task Gradle refused because HotSwan leaves their iOS targets alone
+   * (`iosEnabled = false`, #90; [iosDisabledModulesInOutput]). Their iOS leg is skipped like a module
+   * without an iOS task, after one notice ([iosDisabledNotice]). A text scan cannot decide this: the option may come
+   * from the module it follows or a Gradle property, so Gradle's refusal is the answer. Forgotten when a build file
+   * changes or HotSwan starts ([forgetIosDisabledModules]), so turning the option back on needs nothing more.
+   */
+  private val iosDisabledModules: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+  /** Asks Gradle again on the next save; see [iosDisabledModules]. */
+  fun forgetIosDisabledModules() {
+    iosDisabledModules.clear()
+  }
+
+  /**
+   * Records each module [output] shows Gradle refused an iOS task of ([iosDisabledModulesInOutput]), and says so once
+   * per module. True when one was new: the refusal failed the invocation at configuration, so none of its legs ran and
+   * the caller runs the save again without that module's iOS leg.
+   */
+  private fun recordIosDisabledModules(output: String?, requestedTasks: List<String>, log: (String) -> Unit): Boolean {
+    if (output == null) return false
+    var added = false
+    for (module in iosDisabledModulesInOutput(output, requestedTasks)) {
+      if (iosDisabledModules.add(module)) {
+        added = true
+        log(iosDisabledNotice(module))
+      }
+    }
+    return added
+  }
 
   /**
    * Outcome of one reload request.
@@ -404,8 +436,15 @@ class HotReloadService(private val project: Project) {
     // overridden because the module plausibly applies KMP. Gradle's answer is recorded into
     // [iosArm64ProbeCache] after the invocation (see [iosX64OnlyLegAction]).
     val probedIosModules = mutableListOf<String>()
+    // Modules Gradle said have iOS reload off ([iosDisabledModules]): skipped without a per-save warning, since the
+    // user chose it and was told once.
+    val iosOffModules = mutableListOf<String>()
     val iosTasks: List<String> = if (plan.includeIos) {
       iosModuleGradlePaths.mapNotNull { modulePath ->
+        if (modulePath in iosDisabledModules) {
+          iosOffModules += modulePath
+          return@mapNotNull null
+        }
         val buildScript = readModuleBuildScript(modulePath).orEmpty()
         val suffix = resolveIosReloadTaskSuffix(buildScript)
         when {
@@ -490,6 +529,8 @@ class HotReloadService(private val project: Project) {
             "${x64OnlyIosModules.joinToString(", ")} declares only " +
             "`iosX64()` / `ios { }` — instant/full reload supports the arm64 simulator: declare " +
             "`iosSimulatorArm64()` in the module's build script to enable the iOS leg."
+        } else if (droppedIosModules.isEmpty() && iosOffModules.isNotEmpty()) {
+          iosDisabledOnlyTargetReason(iosOffModules)
         } else {
           "iOS simulator is selected, but no changed file belongs to a Kotlin module with a detectable " +
             "iOS-simulator target (`iosSimulatorArm64()`)" +
@@ -553,6 +594,11 @@ class HotReloadService(private val project: Project) {
     // whose script names no target is probed the way the fast leg probes a convention-plugin module.
     val iosEntryExplicit = settings.iosEntryGradleModulePath.trim().isNotEmpty()
     val iosFullLegTasks: List<IosFullLegTask> = iosFullRouting.modules.mapNotNull { modulePath ->
+      // An entry module with iOS reload off has no full task either; [iosFullLegCannotRunReason] names it.
+      if (modulePath in iosDisabledModules) {
+        if (modulePath !in iosOffModules) iosOffModules += modulePath
+        return@mapNotNull null
+      }
       iosFullLegTask(
         modulePath,
         fastTasks = iosTasksAfterPreflight,
@@ -679,10 +725,12 @@ class HotReloadService(private val project: Project) {
       // The pre-gate ruled out the instant reload and no full task can be named: say why, with the remedy.
       if (iosPreGate.skipPhase1 && iosFullTasks.isEmpty() && iosTasksAfterPreflight.isNotEmpty()) {
         return Result(
-          false, 0, iosFullLegCannotRunReason(iosFullRouting, instantTried = false),
+          false, 0, iosFullLegCannotRunReason(iosFullRouting, instantTried = false, iosOff = iosOffModules),
           nothingApplied = true, legSkipped = true,
         )
       }
+      // Only the iOS leg could have run, and the module has iOS reload off.
+      if (plan.includeIos && iosOffModules.isNotEmpty()) return Result(false, null, iosDisabledOnlyTargetReason(iosOffModules))
       return Result(false, null, "no reload target selected")
     }
     log("hot reload → ${allTasks.joinToString(" ")}")
@@ -724,8 +772,9 @@ class HotReloadService(private val project: Project) {
       )
     ) {
       var residentOutput: String? = null
+      val residentTasks = iosTasksAfterPreflight.map { it + IOS_RESIDENT_RELOAD_TASK_NAME_SUFFIX }
       val attempt = invokeGradleHotReload(
-        iosTasksAfterPreflight.map { it + IOS_RESIDENT_RELOAD_TASK_NAME_SUFFIX }, basePath, settings, log,
+        residentTasks, basePath, settings, log,
         iosGradleProps + IOS_RESIDENT_GRADLE_PROPERTY,
         multiLeg = false,
         iosInvolved = true,
@@ -738,6 +787,10 @@ class HotReloadService(private val project: Project) {
           firstIosOutput = output
         },
       )
+      // iOS reload is off for a module: the phase-1 leg would be refused the same way, so run the save without it.
+      if (!attempt.ok && recordIosDisabledModules(residentOutput, residentTasks, log)) {
+        return run(moduleGradlePaths, desktopModuleGradlePaths, iosModuleGradlePaths, changedFiles, log)
+      }
       when (val decision = iosResidentDecision(attempt.ok, attempt.iosFastMissed, residentOutput, attempt.message)) {
         IosResidentDecision.Took -> residentResult = attempt
         is IosResidentDecision.Fallback ->
@@ -773,6 +826,13 @@ class HotReloadService(private val project: Project) {
         }
       },
     )
+    // Gradle refused a module's iOS task because iOS reload is off there (`iosEnabled = false`). The refusal fails the
+    // whole invocation at configuration, so the Android and Desktop legs did not run either: run the save again, which
+    // now leaves that module out of the iOS leg. Terminates: each re-run follows a module newly recorded, and a
+    // recorded module is never asked for again.
+    if (residentResult == null && !firstResult.ok && recordIosDisabledModules(firstIosOutput, allTasks, log)) {
+      return run(moduleGradlePaths, desktopModuleGradlePaths, iosModuleGradlePaths, changedFiles, log)
+    }
     // Ambiguous-variant recovery. Product flavors declared only in a precompiled convention plugin are
     // invisible to [parseProductFlavors], so the IDE asks for `:app:hotReloadDebug` and Gradle answers
     // `task 'hotReloadDebug' is ambiguous … Candidates are: 'hotReloadDemoDebug', 'hotReloadProdDebug'`.
@@ -866,7 +926,7 @@ class HotReloadService(private val project: Project) {
     // already reaches the result through the leg note.
     if (iosPreGate.skipPhase1 && iosFullTasks.isEmpty() && iosTasksAfterPreflight.isNotEmpty() && iosFullRouting.refusal == null) {
       logIosReloadTiming(null)
-      return iosOutcomeWithoutFullLeg(phase1, iosFullLegCannotRunReason(iosFullRouting, instantTried = false)).withLegNotes()
+      return iosOutcomeWithoutFullLeg(phase1, iosFullLegCannotRunReason(iosFullRouting, instantTried = false, iosOff = iosOffModules)).withLegNotes()
     }
     // Second phase, the full fallback: only when the phase-1 iOS fast leg reported the socket path unavailable
     // (`hotswan-ios: instant reload unavailable …`, exit 0). Runs the full K/N link plus framework copy
@@ -913,6 +973,8 @@ class HotReloadService(private val project: Project) {
         if (iosReloadLandedIn(it)) noteIosReloadLanded(plan.iosUdids, settings.iosBundleId.trim())
       }
       recordIosArm64ProbeOutcomes(iosFullProbedModules, iosFull, log)
+      // An entry module with iOS reload off: this save's result carries the refusal, later saves skip the full leg there.
+      if (!iosFull.ok) recordIosDisabledModules(fullIosOutput, iosFullTasks, log)
       logIosReloadTiming(
         iosLegTiming((System.nanoTime() - tFullStart) / 1_000_000L, fullLaunchedAtUnixMs, fullStages),
       )
@@ -924,7 +986,7 @@ class HotReloadService(private val project: Project) {
           "simulator was NOT updated (see the reason above).",
       )
       logIosReloadTiming(null)
-      return iosOutcomeWithoutFullLeg(phase1, iosFullLegCannotRunReason(iosFullRouting, instantTried = true)).withLegNotes()
+      return iosOutcomeWithoutFullLeg(phase1, iosFullLegCannotRunReason(iosFullRouting, instantTried = true, iosOff = iosOffModules)).withLegNotes()
     }
     logIosReloadTiming(null)
     return phase1.withLegNotes()
@@ -1575,10 +1637,10 @@ class HotReloadService(private val project: Project) {
 
   /**
    * Restarts the app process for an incompatible class change: `adb [-s <serial>] shell am force-stop <pkg>`
-   * then `monkey -p <pkg> -c android.intent.category.LAUNCHER 1` for each target serial (no `-s` with a
-   * single device). A real process restart (fresh `Application` and class table), not
+   * then `am start -n` of its first launcher activity ([LauncherActivity.first], asked of each target serial; no `-s`
+   * with a single device). A real process restart (fresh `Application` and class table), not
    * `Activity.recreate()`, because `RESTART_REQUIRED` means an in-process swap is unsafe. The argv comes
-   * from the pure [restartCommandSequence].
+   * from the pure [launcherQueryCommand] and [restartCommandSequence].
    */
   private fun performAppRestart(settings: HotSwanSettings, log: (String) -> Unit) {
     val pkg = settings.appPackageName.trim()
@@ -1603,23 +1665,41 @@ class HotReloadService(private val project: Project) {
     // aimed at the wrong device force-stops an app the user is not looking at.
     val targets: List<String?> = if (selected.isNotEmpty()) selected else listOf(gradleAndroidSerialOrNull(selected, online))
     for (serial in targets) {
-      for (argv in restartCommandSequence(adb, serial, pkg)) {
-        try {
-          val p = ProcessBuilder(com.skydoves.compose.hotswan.device.AdbShell.quoted(argv)).redirectErrorStream(true).start()
-          val out = p.inputStream.bufferedReader().readText().trim()
-          p.waitFor(10, TimeUnit.SECONDS)
-          val tag = argv.drop(if (serial != null) 4 else 2).joinToString(" ")
-          if (p.exitValue() == 0) {
-            log("restart: $tag${if (serial != null) " (-s $serial)" else ""} ok")
-          } else {
-            log(
-              "restart: $tag exited ${p.exitValue()}${if (out.isNotEmpty()) " — $out" else ""}" +
-                adbAmbiguousDeviceRemedyOrEmpty(out),
-            )
-          }
-        } catch (e: Exception) {
-          log("restart command failed (${argv.joinToString(" ")}): ${e.message}")
+      val on = if (serial != null) " (-s $serial)" else ""
+      var firstAnswer: String? = null
+      val component = LauncherActivity.first(pkg) { category ->
+        runCommandBounded(
+          ProcessBuilder(com.skydoves.compose.hotswan.device.AdbShell.quoted(launcherQueryCommand(adb, serial, pkg, category))).redirectErrorStream(true),
+          RESTART_COMMAND_TIMEOUT_MS,
+        ).output.also { if (firstAnswer == null) firstAnswer = it }
+      }
+      var allOk = true
+      for (argv in restartCommandSequence(adb, serial, pkg, component)) {
+        val result = runCommandBounded(
+          ProcessBuilder(com.skydoves.compose.hotswan.device.AdbShell.quoted(argv)).redirectErrorStream(true),
+          RESTART_COMMAND_TIMEOUT_MS,
+        )
+        val out = result.output.trim()
+        val tag = argv.drop(if (serial != null) 4 else 2).joinToString(" ")
+        // `am start` exits 0 when it cannot start the activity too; its `Error:` line says so.
+        val error = LauncherActivity.amStartError(out)
+        if (result.succeeded && error == null) {
+          log("restart: $tag$on ok")
+        } else {
+          allOk = false
+          log(
+            "restart: $tag$on " + (error ?: "exited ${result.exitCode}${if (out.isNotEmpty()) ": $out" else ""}") +
+              adbAmbiguousDeviceRemedyOrEmpty(out),
+          )
         }
+      }
+      if (component == null) {
+        // The sequence was the force-stop alone; an ambiguous-device failure already logged its remedy above.
+        val said = firstAnswer.orEmpty().trim().lines().lastOrNull { it.isNotBlank() }?.trim().orEmpty()
+        log(
+          "restart: found no launcher activity of $pkg$on (${said.ifEmpty { "no answer" }}), so it was " +
+            (if (allOk) "stopped but not relaunched" else "not relaunched") + ": start it yourself.",
+        )
       }
     }
   }
@@ -4615,22 +4695,39 @@ internal fun parseRestartReason(message: String?): String {
   return reason.trim().ifEmpty { "incompatible class change" }
 }
 
-/**
- * The adb argv sequence for a real process restart of [pkg] on [serial] (null means no `-s`): force-stop,
- * then a LAUNCHER monkey relaunch. Force-stop must come first so the new process starts cold. Returns
- * argv only, so the exact sequence is testable.
- */
-internal fun restartCommandSequence(adb: String, serial: String?, pkg: String): List<List<String>> {
-  fun base() = buildList {
-    add(adb)
-    if (serial != null) { add("-s"); add(serial) }
-    add("shell")
-  }
-  return listOf(
-    base() + listOf("am", "force-stop", pkg),
-    base() + listOf("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"),
-  )
+/** Per adb command of [HotReloadService.performAppRestart]; each one returns at once on a healthy device. */
+private const val RESTART_COMMAND_TIMEOUT_MS: Long = 10_000L
+
+/** `adb [-s serial] shell`, the prefix of every restart command ([serial] null means no `-s`). */
+private fun adbShellBase(adb: String, serial: String?): List<String> = buildList {
+  add(adb)
+  if (serial != null) { add("-s"); add(serial) }
+  add("shell")
 }
+
+/**
+ * The adb argv that lists [pkg]'s MAIN activities in [category] on [serial], best first ([LauncherActivity.first] asks
+ * each of [LauncherActivity.CATEGORIES] in turn).
+ */
+internal fun launcherQueryCommand(
+  adb: String,
+  serial: String?,
+  pkg: String,
+  category: String = LauncherActivity.CATEGORIES.first(),
+): List<String> = adbShellBase(adb, serial) + LauncherActivity.queryArgs(pkg, category)
+
+/**
+ * The adb argv sequence for a real process restart of [pkg] on [serial] (null means no `-s`): force-stop, then
+ * `am start -n` of [component], the first launcher [launcherQueryCommand] listed. Force-stop must come first so the
+ * new process starts cold. With no [component] it is the force-stop alone: the process must not keep running code
+ * the change made unsafe, and any later launch then starts a fresh one. Returns argv only, so the exact sequence is
+ * testable.
+ */
+internal fun restartCommandSequence(adb: String, serial: String?, pkg: String, component: String?): List<List<String>> =
+  listOfNotNull(
+    adbShellBase(adb, serial) + listOf("am", "force-stop", pkg),
+    component?.let { adbShellBase(adb, serial) + listOf("am", "start", "-n", it) },
+  )
 
 /**
  * Task-name prefix for the JVM desktop push, namespaced (`hotswanReload…`) so it coexists with JetBrains
@@ -4806,6 +4903,44 @@ internal fun iosArm64TaskNotFoundInOutput(output: String, modulePath: String): B
   return Regex("[Tt]ask '$task(?:Fast)?' not found in project '$module'").containsMatchIn(output) ||
     Regex("Cannot locate tasks that match '$module:$task(?:Fast)?'").containsMatchIn(output)
 }
+
+/**
+ * The modules whose HotSwan iOS task Gradle refused in [output] because HotSwan leaves their iOS targets as they are
+ * (`iosEnabled = false`, #90). The Gradle plugin's refusal
+ * (`InterpreterCompilerGradlePlugin.iosDisabledTaskRefusal`) fails the whole invocation at configuration, before any
+ * leg runs, and ends with `[hotswan-ios-disabled <module>]`:
+ *
+ * ```
+ * * What went wrong:
+ * A problem occurred configuring project ':shared'.
+ * > hotswan: `:shared:hotswanReloadIosSimulatorArm64Fast` cannot run: … [hotswan-ios-disabled :shared]
+ * ```
+ *
+ * Keyed on that token, not the prose, which may be reworded. Only a module one of [requestedTasks] belongs to counts,
+ * so text from elsewhere in the output cannot switch off a module this invocation did not ask for.
+ */
+internal fun iosDisabledModulesInOutput(output: String, requestedTasks: Collection<String>): Set<String> {
+  val requested = requestedTasks.map { it.substringBeforeLast(':') }.toSet()
+  return IOS_DISABLED_REFUSAL_TOKEN.findAll(output).map { it.groupValues[1] }.filter { it in requested }.toSet()
+}
+
+private val IOS_DISABLED_REFUSAL_TOKEN = Regex("""\[hotswan-ios-disabled (:[^\s\]]*)]""")
+
+/** The once-per-module notice for [HotReloadService]'s record of a module with iOS reload off. */
+internal fun iosDisabledNotice(modulePath: String): String =
+  "hotswan-ios: ${iosDisabledWhat(listOf(modulePath))}; HotSwan asks Gradle again once a build file changes or " +
+    "HotSwan restarts. Until then saves leave it out of the iOS leg, and any Android or Desktop reload still runs."
+
+/** A save that could only have reloaded the simulator, where every module it reaches has iOS reload off. */
+internal fun iosDisabledOnlyTargetReason(modulePaths: List<String>): String =
+  "iOS simulator is selected, but there is nothing to reload: ${iosDisabledWhat(modulePaths)}; otherwise select an " +
+    "Android device or Desktop"
+
+/** What iOS reload being off means for [modulePaths], and how to turn it back on. */
+internal fun iosDisabledWhat(modulePaths: List<String>): String =
+  "iOS reload is off for ${modulePaths.joinToString(", ")} (`iosEnabled = false`, so its iOS targets build as they do " +
+    "without HotSwan). To hot reload on the simulator, set `iosEnabled` back to `true` in its `hotSwanCompiler { }` " +
+    "block, in the module it follows, or as `hotswan.iosEnabled` in gradle.properties"
 
 /**
  * Whether a module's iOS target may be declared in a convention plugin, out of sight of
@@ -7778,12 +7913,20 @@ internal fun iosEntryProbeAttemptLine(modulePath: String): String =
 
 /**
  * Why the full reload cannot run, with the remedy. [instantTried] is false when the pre-gate skipped the
- * instant reload because it could not carry the edit.
+ * instant reload because it could not carry the edit. [iosOff] holds the modules Gradle said have iOS reload off
+ * (`iosEnabled = false`), which have no full task by choice rather than for want of a target.
  */
-internal fun iosFullLegCannotRunReason(routing: IosFullLegRouting, instantTried: Boolean): String {
+internal fun iosFullLegCannotRunReason(
+  routing: IosFullLegRouting,
+  instantTried: Boolean,
+  iosOff: Collection<String> = emptyList(),
+): String {
   val head = if (instantTried) "the iOS instant reload did not apply" else "the iOS instant reload cannot carry this edit"
   // A routing refusal reaches the message through the leg note, remedy included, so it is not said twice.
   if (routing.refusal != null) return "$head, and the full reload was not run"
+  if (routing.modules.isNotEmpty() && routing.modules.all { it in iosOff }) {
+    return "$head, and the full reload cannot run: ${iosDisabledWhat(routing.modules)}"
+  }
   val what = if (routing.modules.isEmpty()) {
     "no module was found to link the app's framework from"
   } else {

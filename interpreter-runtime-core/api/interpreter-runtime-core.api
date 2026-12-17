@@ -217,6 +217,7 @@ public final class com/skydoves/compose/hotswan/interpreter/runtime/Interpreter 
 	public static final fun resourceDp (Ljava/lang/String;F)F
 	public static final fun resourceInt (Ljava/lang/String;I)I
 	public static final fun resourceString (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+	public static final fun servesPackagedBaseline (Ljava/lang/ClassLoader;)Z
 	public final fun setActive (Lcom/skydoves/compose/hotswan/interpreter/runtime/InterpreterDispatcher;)V
 }
 

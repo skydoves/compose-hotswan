@@ -28,8 +28,9 @@ import java.io.File
 
 /**
  * Issue #64: the unit tests of a module load the instrumented classes of every library on their runtime
- * classpath, so they need those libraries' baselines ([CrossModuleArtifacts.Channel.UNIT_TEST_BASELINE]). Without
- * them a library's coroutines ran as type defaults in a consumer's `test<Variant>UnitTest`.
+ * classpath, so where they interpret, they need those libraries' baselines ([CrossModuleArtifacts.Channel.UNIT_TEST_BASELINE]).
+ * Without them a library's coroutines ran as type defaults in a consumer's `test<Variant>UnitTest`. Since #88 unit
+ * tests interpret only under `-Photswan.unitTestBaseline=true`, which resolves this channel; libraries publish it either way.
  *
  * `java-library` projects stand in for Android libraries: what is under test is which published baselines the test
  * runtime classpath resolves, and that is the same Gradle resolution.

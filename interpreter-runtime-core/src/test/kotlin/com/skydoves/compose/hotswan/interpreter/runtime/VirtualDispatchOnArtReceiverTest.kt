@@ -43,9 +43,10 @@ internal class VdCircle : VdShape()
  * demand.
  *
  * `invokeWithReceiver` therefore resolves from the receiver's runtime class first for the
- * receiver-dispatched opcodes and falls back to the declared owner. The tests pin both halves: the
- * override wins, and every other route (inheritance, non-interp receivers, INVOKESPECIAL's
- * declared-owner contract) is unchanged.
+ * receiver-dispatched opcodes and falls back to the declared owner, unless a class between the two
+ * that the interpreter does not hold overrides the method (#88, `CompiledOverrideDispatchTest`).
+ * The tests pin both halves: the override wins, and every other route (inheritance, non-interp
+ * receivers without an override, INVOKESPECIAL's declared-owner contract) is unchanged.
  */
 class VirtualDispatchOnArtReceiverTest {
 
@@ -152,12 +153,13 @@ class VirtualDispatchOnArtReceiverTest {
   }
 
   /**
-   * The receiver's class is not interp-resident (only the declared owner is). The receiver-rooted
-   * lookup misses and the declared-owner walk must still run; dropping straight to the ART bridge
-   * would be wrong, since ART holds the stale install-time body for a class the reload just
-   * replaced.
+   * The receiver's class is not interp-resident (only the declared owner is) and does not override
+   * `area()`. The receiver-rooted lookup misses and the declared-owner walk must still run; dropping
+   * straight to the ART bridge would be wrong, since ART holds the stale install-time body for a
+   * class the reload just replaced. Had the compiled receiver overridden it, that override would run
+   * (#88, `CompiledOverrideDispatchTest`).
    */
-  @Test fun `a non-interp-resident receiver still falls back to the declared owner`() {
+  @Test fun `a non-interp-resident receiver without an override still runs the declared owner`() {
     val result = callArea(VdCircle(), ownerAtCallsite = shapeName) {
       installNewFromBytecode(classBytes(shapeName, "java/lang/Object", 10))
       // VdCircle deliberately not registered.

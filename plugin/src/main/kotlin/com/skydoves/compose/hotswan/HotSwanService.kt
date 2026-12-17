@@ -780,6 +780,8 @@ class HotSwanService(private val project: Project) : Disposable {
     // The literal fast path's iOS skip note is said once per situation, so a new session may say it once more (see
     // [HotReloadService.forgetIosLiteralSkipAnnouncement]).
     HotReloadService.getInstance(project).forgetIosLiteralSkipAnnouncement()
+    // A module Gradle said has iOS reload off is asked again, and said again if it still is.
+    HotReloadService.getInstance(project).forgetIosDisabledModules()
 
     // Poll `adb shell pidof <appPackageName>` so the tool-window indicator reflects the app's liveness ("WATCHING"
     // vs "READY please run your app"). Stops when `stop()` cancels [connectionPollJob].
@@ -1737,6 +1739,8 @@ class HotSwanService(private val project: Project) : Disposable {
   private fun onBuildConfigChanged(files: List<String>) {
     val fileNames = files.joinToString(", ")
     log("Build config changed: $fileNames")
+    // The edit may have turned `iosEnabled` back on; the next save asks Gradle rather than skipping on an old answer.
+    HotReloadService.getInstance(project).forgetIosDisabledModules()
 
     // ERROR is armed; otherwise a build-config edit made after a failed reload would be deferred onto a flag only a
     // completing reload clears.

@@ -1351,6 +1351,9 @@ internal class StackInterpreter(
   private val unboxImplCache = java.util.concurrent.ConcurrentHashMap<Class<*>, java.lang.reflect.Method>()
   private val NO_UNBOX_SENTINEL: java.lang.reflect.Method = Any::class.java.getMethod("hashCode")
 
+  /** Virtual dispatch past classes the interpreter does not hold (#88). */
+  private val compiledOverrides = CompiledOverrideSelector(classTable, artBridge)
+
   private fun invokeWithReceiver(node: MethodInsnNode, method: MethodNode, frame: Frame, opcode: Int) {
     val parsed = Descriptors.parsed(node.desc)
     val args = popArgsBoxed(parsed.params, frame)
@@ -1605,12 +1608,31 @@ internal class StackInterpreter(
     } else {
       null // INVOKESPECIAL dispatches on the declared owner.
     }
+    // Where ART resolves the call when a compiled class overrides it ([CompiledOverrideSelector]).
+    var artOwner = node.owner
     val resolved = receiverOwner
       ?.takeIf { it != node.owner }
       ?.let { classTable.findInterpretedClass(it) }
       ?.let { walkInterpreterDispatch(it, node.name + node.desc) }
-      ?: classTable.findInterpretedClass(node.owner)
-        ?.let { walkInterpreterDispatch(it, node.name + node.desc) }
+      ?: classTable.findInterpretedClass(node.owner)?.let { ownerClass ->
+        val nameAndDesc = node.name + node.desc
+        walkInterpreterDispatch(ownerClass, nameAndDesc)?.let { ownerResolved ->
+          // The receiver's own interpreted chain, if any, did not declare it, so a class between the
+          // receiver's runtime class and the owner may still override it (#88).
+          if (receiverOwner == null || receiverOwner == node.owner || !CompiledOverrideSelector.enabled) {
+            ownerResolved
+          } else {
+            when (val selected = compiledOverrides.select(receiver.javaClass, node.owner, nameAndDesc, ownerResolved)) {
+              null -> ownerResolved
+              is CompiledOverrideSelector.Selection.Interpreted -> selected.ic to selected.method
+              is CompiledOverrideSelector.Selection.Compiled -> {
+                selected.artOwner?.let { artOwner = it }
+                null
+              }
+            }
+          }
+        }
+      }
     if (resolved != null) {
       val resolvedClass = resolved.first
       val resolvedMethod = if (node.name + node.desc == INVOKE_SUSPEND_NAME_DESC) {
@@ -1626,9 +1648,12 @@ internal class StackInterpreter(
       pushReturnValue(parsed.returnDesc, result, frame)
       return
     }
-    // Not declared along either interpreted chain: the method may live on an ART supertype.
+    // Not declared along either interpreted chain, so the method may live on an ART supertype; or a
+    // compiled class overrides it. Either way this virtual call on the receiver selects it. An
+    // `artOwner` that is a class keeps INVOKEVIRTUAL even when the call site named an interface.
     val returnDesc = parsed.returnDesc
-    val result = invokeArtOrIgnoreUnknown(opcode, node.owner, node.name, node.desc, receiver, args, returnDesc)
+    val artOpcode = if (artOwner == node.owner) opcode else INVOKEVIRTUAL
+    val result = invokeArtOrIgnoreUnknown(artOpcode, artOwner, node.name, node.desc, receiver, args, returnDesc)
     pushReturnValue(returnDesc, result, frame)
   }
 

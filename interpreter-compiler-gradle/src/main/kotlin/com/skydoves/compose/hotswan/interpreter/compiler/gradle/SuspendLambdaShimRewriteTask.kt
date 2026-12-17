@@ -126,7 +126,7 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
     val enabled = shimRewriteEnabled.get()
     // Both inputs are non-incremental, so a change to either re-emits every class with the new answer. Asked only
     // when a class is emitted: an incremental run that touches no coroutine class (most reloads) scans nothing.
-    val keepCompiledAnswer = lazy { keepCompiledBodies.get() && runtimeDeclaresDispatchReady() }
+    val keepCompiledAnswer = lazy { keepCompiledBodies.get() && runtimeDeclaresDispatchReady(compileClasspath.files) }
     val keepCompiled by keepCompiledAnswer
 
     // Safe to run incrementally: for coroutine-impl subclasses the relative path under the source root is the
@@ -212,25 +212,6 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
   }
 
   /**
-   * Whether the `Interpreter` on [compileClasspath] declares `dispatchReady`, which the guard calls; `true` when no
-   * `Interpreter` is there to ask (see [compileClasspath]).
-   */
-  private fun runtimeDeclaresDispatchReady(): Boolean {
-    val entry = ClassFileAsmUtils.INTERPRETER_OWNER + ".class"
-    for (root in compileClasspath.files) {
-      val bytes = when {
-        root.isDirectory -> File(root, entry).takeIf { it.isFile }?.readBytes()
-        root.isFile && root.name.endsWith(".jar") -> ZipFile(root).use { zip ->
-          zip.getEntry(entry)?.let { e -> zip.getInputStream(e).use { it.readBytes() } }
-        }
-        else -> null
-      } ?: continue
-      return ClassFileAsmUtils.declaresDispatchReady(bytes)
-    }
-    return true
-  }
-
-  /**
    * A coroutine inside a rewritten method's compiled twin (`ClassFileAsmUtils.isCompiledFallbackClass`). It never
    * runs on a device, so it gets neither a shim nor a shipped original; where it does run (Compose Preview) it
    * runs as compiled.
@@ -301,5 +282,27 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
   private fun isGenuineSiblingDerived(internalName: String, roots: List<File>): Boolean {
     val owner = ClassFileAsmUtils.userEquivalentOfInterpClass(internalName)?.substringBefore('$') ?: return false
     return roots.any { File(it, "$owner.class").isFile }
+  }
+
+  internal companion object {
+    /**
+     * Whether the `Interpreter` on [classpath] declares `dispatchReady`, which every guard calls; `true` when no
+     * `Interpreter` is there to ask (see [compileClasspath]). Also asked by [HotswanClassTransformTask] for the hoisted
+     * lambda bodies it guards.
+     */
+    fun runtimeDeclaresDispatchReady(classpath: Iterable<File>): Boolean {
+      val entry = ClassFileAsmUtils.INTERPRETER_OWNER + ".class"
+      for (root in classpath) {
+        val bytes = when {
+          root.isDirectory -> File(root, entry).takeIf { it.isFile }?.readBytes()
+          root.isFile && root.name.endsWith(".jar") -> ZipFile(root).use { zip ->
+            zip.getEntry(entry)?.let { e -> zip.getInputStream(e).use { it.readBytes() } }
+          }
+          else -> null
+        } ?: continue
+        return ClassFileAsmUtils.declaresDispatchReady(bytes)
+      }
+      return true
+    }
   }
 }

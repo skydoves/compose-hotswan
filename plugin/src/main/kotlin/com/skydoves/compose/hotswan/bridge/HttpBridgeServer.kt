@@ -420,7 +420,7 @@ class HttpBridgeServer(private val project: Project) {
 
     // Launch the app after installation. The build just wrote the APK's metadata, so a missing ID can be read now.
     val packageName = service.appPackageNameOrDetect()
-    // Force-stop and monkey-launch are adb, so they need a real device; `null` (Desktop-only) means nothing to launch.
+    // Force-stop and the launch are adb, so they need a real device; `null` (Desktop-only) means nothing to launch.
     val restartSerial = pickAdbSerialOrNull(emptyList(), settings.getSelectedSerials())
     val launched = if (packageName.isNotEmpty() && restartSerial != null) {
       try {

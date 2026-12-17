@@ -798,7 +798,10 @@ class IosDynamicCacheWiringTest {
   fun `the Xcode build's capture is a finalizer of the embed task, keeping the whole linked manifest set`() {
     val code = pluginCode()
     val apply = functionBody(code, "override fun apply(target: Project)")
-    assertTrue("registered from apply(): $apply", apply.contains("registerIosXcodeBuildManifestCapture(target)"))
+    val settle = functionBody(code, "internal fun settleIos(project: Project)")
+    // Issue #90: behind the module's iOS decision, which apply() registers.
+    assertTrue("registered by the iOS gate: $settle", settle.contains("registerIosXcodeBuildManifestCapture(project)"))
+    assertTrue("the gate registered from apply(): $apply", apply.contains("target.whenEvaluated { settleIos(this) }"))
     val capture = functionBody(code, "private fun registerIosXcodeBuildManifestCapture")
     assertTrue(
       "own module's manifest and every dependency module's published one, as files the action reads: $capture",

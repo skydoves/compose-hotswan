@@ -499,61 +499,32 @@ class DeviceBridge(
     return packageName
   }
 
-  /** Attempts to launch a package. Returns true if successful. */
+  /**
+   * Starts [packageName]'s first launcher activity ([LauncherActivity.first], a TV app's LEANBACK_LAUNCHER one when it
+   * has no LAUNCHER one). Returns false when the device lists none (the package is not installed under this name, so
+   * [restartApp] tries a suffixed one) or `am start` fails.
+   */
   private suspend fun tryLaunchPackage(adb: String, serialArgs: List<String>, packageName: String): Boolean {
-    val launchActivity = resolveLauncherActivity(adb, serialArgs.toTypedArray(), packageName)
-    val activityPattern = Regex("^[a-zA-Z0-9._/\$]+$")
+    var firstAnswer: String? = null
+    val component = LauncherActivity.first(packageName) { category ->
+      runCommand(adb, *serialArgs.toTypedArray(), "shell", *LauncherActivity.queryArgs(packageName, category).toTypedArray())
+        .output.also { if (firstAnswer == null) firstAnswer = it }
+    }
+    if (component == null) {
+      onLog(LogEntry(message = "No launcher activity of $packageName on the device: ${firstAnswer.orEmpty().lines().lastOrNull { it.isNotBlank() }?.trim().orEmpty()}"))
+      return false
+    }
 
     delay(1000) // wait for force-stop to take effect
 
-    if (launchActivity != null && activityPattern.matches(launchActivity)) {
-      val launchResult = runCommand(adb, *serialArgs.toTypedArray(), "shell", "am", "start", "-n", launchActivity)
-      if (!launchResult.output.contains("Error")) {
-        onLog(LogEntry(message = "Relaunched $launchActivity"))
-        return true
-      }
-    }
-
-    // Fallback: launch via the LAUNCHER intent with monkey.
-    val monkeyResult = runCommand(adb, *serialArgs.toTypedArray(), "shell", "monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1")
-    if (monkeyResult.output.contains("Events injected: 1")) {
-      onLog(LogEntry(message = "Relaunched $packageName (via monkey)"))
+    val launchResult = runCommand(adb, *serialArgs.toTypedArray(), "shell", "am", "start", "-n", component)
+    val error = LauncherActivity.amStartError(launchResult.output)
+    if (launchResult.success && error == null) {
+      onLog(LogEntry(message = "Relaunched $component"))
       return true
     }
-
+    onLog(LogEntry(message = "Could not start $component: ${error ?: launchResult.output}", isError = true))
     return false
-  }
-
-  /**
-   * Resolves the LAUNCHER activity for the given package:
-   * 1. `cmd package resolve-activity --brief` (fast, reliable on API 24+)
-   * 2. `dumpsys package` parsing (broader compatibility)
-   */
-  private fun resolveLauncherActivity(adb: String, serialArgs: Array<String>, packageName: String): String? {
-    // Strategy 1: resolve-activity --brief.
-    try {
-      val resolveResult = runCommand(adb, *serialArgs, "shell", "cmd", "package", "resolve-activity", "--brief", packageName)
-      val resolved = resolveResult.output.lines().lastOrNull()?.trim()
-        ?.takeIf { it.contains("/") && !it.contains("No activity") }
-      if (resolved != null) return resolved
-    } catch (_: Exception) {}
-
-    // Strategy 2: parse dumpsys package for the LAUNCHER category.
-    try {
-      val dumpsysResult = runCommand(adb, *serialArgs, "shell", "dumpsys", "package", packageName)
-      val lines = dumpsysResult.output.lines()
-      for (i in lines.indices) {
-        if (lines[i].contains("android.intent.category.LAUNCHER")) {
-          // The activity name is typically a few lines above the LAUNCHER line.
-          for (j in i downTo maxOf(0, i - 10)) {
-            val match = Regex("($packageName/[\\w.]+)").find(lines[j])
-            if (match != null) return match.groupValues[1]
-          }
-        }
-      }
-    } catch (_: Exception) {}
-
-    return null
   }
 
   /**

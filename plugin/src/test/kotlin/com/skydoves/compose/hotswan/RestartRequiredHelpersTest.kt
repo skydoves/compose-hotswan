@@ -22,10 +22,10 @@ import org.junit.Test
 
 /**
  * Pure-function tests for the IDE-side restart hook helpers
- * ([isRestartRequiredMessage] / [parseRestartReason] / [restartCommandSequence]).
+ * ([isRestartRequiredMessage] / [parseRestartReason] / [launcherQueryCommand] / [restartCommandSequence]).
  *
  * The `RESTART_REQUIRED` Gradle message routes to a true process restart
- * (`am force-stop` + `monkey … LAUNCHER`, in that order, not
+ * (`am force-stop` + `am start -n` of the first launcher activity, in that order, not
  * `Activity.recreate()`), with the build-side reason surfaced; a normal
  * `failed to talk` / generic failure does not trigger a restart.
  */
@@ -63,33 +63,49 @@ class RestartRequiredHelpersTest {
     assertEquals("incompatible class change", parseRestartReason("   "))
   }
 
-  @Test fun `restart sequence is force-stop then LAUNCHER monkey - never recreate - no serial`() {
-    val seq = restartCommandSequence("/sdk/adb", null, "com.x.app")
+  @Test fun `restart sequence is force-stop then am start of the launcher - never recreate - no serial`() {
+    val seq = restartCommandSequence("/sdk/adb", null, "com.x.app", "com.x.app/.MainActivity")
     assertEquals(2, seq.size)
     assertEquals(listOf("/sdk/adb", "shell", "am", "force-stop", "com.x.app"), seq[0])
-    assertEquals(
-      listOf("/sdk/adb", "shell", "monkey", "-p", "com.x.app", "-c", "android.intent.category.LAUNCHER", "1"),
-      seq[1],
-    )
-    // explicitly not Activity.recreate / am start with the same task (true restart)
+    assertEquals(listOf("/sdk/adb", "shell", "am", "start", "-n", "com.x.app/.MainActivity"), seq[1])
+    // explicitly not Activity.recreate (true restart), and never monkey, which picks a launcher at random
     assertFalse(seq.flatten().any { it.contains("recreate", ignoreCase = true) })
+    assertFalse(seq.flatten().any { it.contains("monkey") })
   }
 
   @Test fun `restart sequence includes -s when a serial is selected, force-stop first`() {
-    val seq = restartCommandSequence("adb", "emulator-5554", "com.x.app")
+    val component = "dev.zacsweers.catchup.debug/catchup.app.ui.activity.MainActivity"
+    val seq = restartCommandSequence("adb", "emulator-5554", "dev.zacsweers.catchup.debug", component)
     assertEquals(
-      listOf("adb", "-s", "emulator-5554", "shell", "am", "force-stop", "com.x.app"),
+      listOf("adb", "-s", "emulator-5554", "shell", "am", "force-stop", "dev.zacsweers.catchup.debug"),
       seq[0],
     )
+    assertEquals(listOf("adb", "-s", "emulator-5554", "shell", "am", "start", "-n", component), seq[1])
+  }
+
+  @Test fun `with no launcher activity the restart is the force-stop alone`() {
+    assertEquals(
+      listOf(listOf("adb", "-s", "emulator-5554", "shell", "am", "force-stop", "com.x.app")),
+      restartCommandSequence("adb", "emulator-5554", "com.x.app", null),
+    )
+  }
+
+  @Test fun `the launcher query asks for MAIN and LAUNCHER of the package`() {
     assertEquals(
       listOf(
-        "adb", "-s", "emulator-5554", "shell", "monkey", "-p", "com.x.app",
-        "-c", "android.intent.category.LAUNCHER", "1",
+        "adb", "-s", "emulator-5554", "shell", "cmd", "package", "query-activities", "--brief",
+        "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "com.x.app",
       ),
-      seq[1],
+      launcherQueryCommand("adb", "emulator-5554", "com.x.app"),
     )
-    // ordering invariant: force-stop must precede the relaunch
-    assertTrue(seq[0].contains("force-stop"))
-    assertTrue(seq[1].contains("monkey"))
+    assertEquals(listOf("/sdk/adb", "shell"), launcherQueryCommand("/sdk/adb", null, "com.x.app").take(2))
+    // The TV query a restart makes when the LAUNCHER one lists nothing.
+    assertEquals(
+      listOf(
+        "adb", "-s", "emulator-5554", "shell", "cmd", "package", "query-activities", "--brief",
+        "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LEANBACK_LAUNCHER", "com.x.app",
+      ),
+      launcherQueryCommand("adb", "emulator-5554", "com.x.app", "android.intent.category.LEANBACK_LAUNCHER"),
+    )
   }
 }

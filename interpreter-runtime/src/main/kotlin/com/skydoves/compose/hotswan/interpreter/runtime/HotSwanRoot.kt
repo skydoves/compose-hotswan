@@ -52,6 +52,34 @@ public object HotSwanRoot {
   @Volatile
   internal var baselineInstalled: Boolean = false
 
+  /** Set once [servesThisProcess] has said why it declined, so a Robolectric run says it once, not per test. */
+  @Volatile
+  private var declineReported: Boolean = false
+
+  /**
+   * Whether [Application.installInterpreterBaseline] may start HotSwan here ([Interpreter.servesPackagedBaseline]):
+   * always on a device, and off one (a local unit test under Robolectric) only where the classpath carries a baseline,
+   * which `-Photswan.unitTestBaseline=true` puts there. A decline is reported once, so a test run that expected
+   * interpretation can see why it got none.
+   */
+  internal fun servesThisProcess(classLoader: ClassLoader?): Boolean {
+    if (Interpreter.servesPackagedBaseline(classLoader)) return true
+    if (!declineReported) {
+      declineReported = true
+      log(
+        "HotSwan does not start in this process: it is not an Android device and its classpath carries no HotSwan " +
+          "baseline (a local unit test, as under Robolectric), so instrumented code runs as compiled. " +
+          "-Photswan.unitTestBaseline=true interprets it instead.",
+      )
+    }
+    return false
+  }
+
+  /** Test seam: lets the next decline report again. */
+  internal fun resetDeclineReportedForTest() {
+    declineReported = false
+  }
+
   // Baseline registration. A baseline class is parsed into the interpreter when the app first runs it
   // ([lazyRegisterBaseline], reached through `ClassTable.findInterpretedClass`). A parsed class holds about
   // [PARSED_CLASS_FACTOR] times its bytes for the process lifetime, so parsing every class at startup held a
@@ -395,6 +423,9 @@ public fun Application.installInterpreterBaseline() {
   if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
   // Idempotency guard; initializers run before `Application.onCreate`, and a redundant pass is harmless.
   if (HotSwanRoot.baselineInstalled) return
+  // Do nothing in a local unit test under Robolectric (#88), whose merged assets hold the baseline: there
+  // instrumented code runs as compiled, as without HotSwan.
+  if (!HotSwanRoot.servesThisProcess(classLoader)) return
   HotSwanRoot.assertBoundaryApiPresent(classLoader)
   val dispatcher = HotSwanRoot.dispatcherForApplication(this)
   // Digest lookups for classes the APK ships no baseline bytes for; read on first use.

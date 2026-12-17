@@ -24,7 +24,7 @@ import org.junit.Test
  * **A `RESTART_REQUIRED` must be attributed to the leg that demanded it, and only an Android-attributed
  * one may touch adb.**
  *
- * `performAppRestart` is pure adb: `am force-stop <pkg>` + a LAUNCHER `monkey` relaunch of the configured
+ * `performAppRestart` is pure adb: `am force-stop <pkg>` + an `am start` of the launcher activity of the configured
  * **Android** package. Both `RESTART_REQUIRED` emission points (`HotReloadTask`'s build-time marker gate
  * and its server reply) are platform-neutral, so the desktop leg produces the identical text. Routing on
  * `androidLegRan` alone breaks in both directions:

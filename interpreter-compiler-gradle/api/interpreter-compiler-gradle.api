@@ -191,10 +191,12 @@ public final class com/skydoves/compose/hotswan/interpreter/compiler/gradle/HotS
 
 public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/HotswanClassTransformTask : org/gradle/api/DefaultTask {
 	public fun <init> ()V
+	public abstract fun getCompileClasspath ()Lorg/gradle/api/file/ConfigurableFileCollection;
 	public abstract fun getCoroutineShimDir ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getDispatchRewriteEnabled ()Lorg/gradle/api/provider/Property;
 	public abstract fun getInputDirs ()Lorg/gradle/api/provider/ListProperty;
 	public abstract fun getInputJars ()Lorg/gradle/api/provider/ListProperty;
+	public abstract fun getKeepCompiledBodies ()Lorg/gradle/api/provider/Property;
 	public abstract fun getOutputJar ()Lorg/gradle/api/file/RegularFileProperty;
 }
 
@@ -212,6 +214,7 @@ public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/I
 	public abstract fun getInjectReloadAdapter ()Lorg/gradle/api/provider/Property;
 	public abstract fun getInstrumentObjects ()Lorg/gradle/api/provider/Property;
 	public abstract fun getIosBundleId ()Lorg/gradle/api/provider/Property;
+	public abstract fun getIosEnabled ()Lorg/gradle/api/provider/Property;
 	public abstract fun getIosPromoteRemember ()Lorg/gradle/api/provider/Property;
 	public abstract fun getLiteralPatching ()Lorg/gradle/api/provider/Property;
 	public final fun getPreview ()Lcom/skydoves/compose/hotswan/interpreter/compiler/gradle/InterpreterExtension$PreviewExtension;

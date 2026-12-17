@@ -33,6 +33,7 @@ import com.skydoves.compose.hotswan.interpreter.compiler.gradle.InterpreterCompi
 import com.skydoves.compose.hotswan.interpreter.compiler.gradle.InterpreterCompilerGradlePlugin.Companion.opStreamManifestCompilerArgsIfEnabled
 import com.skydoves.compose.hotswan.interpreter.compiler.gradle.InterpreterCompilerGradlePlugin.Companion.qualifyIosRuntimeVersion
 import com.skydoves.compose.hotswan.interpreter.compiler.gradle.InterpreterCompilerGradlePlugin.Companion.shouldInstrumentPlatform
+import org.gradle.api.internal.project.ProjectInternal
 import org.gradle.testfixtures.ProjectBuilder
 import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import org.junit.Assert.assertEquals
@@ -1193,19 +1194,27 @@ class IosSimulatorReloadGateTest {
     File(dir, "gradle.properties").writeText("hotswanIosBaseName=hotswanreloadZZQ7\n")
     val project = ProjectBuilder.builder().withProjectDir(dir).build()
 
-    val thrown = runCatching { InterpreterCompilerGradlePlugin().apply(project) }.exceptionOrNull()
+    // The leg is registered once the module's iOS decision is taken (#90), after its build script: the build
+    // fails while configuring the module, before anything is linked.
+    InterpreterCompilerGradlePlugin().apply(project)
+    val thrown = runCatching { (project as ProjectInternal).evaluate() }.exceptionOrNull()
 
-    assertTrue("apply() must fail, not silently register a colliding leg: $thrown", thrown != null)
-    assertTrue("the failure must be the base-name rejection: $thrown", thrown!!.message.orEmpty().contains("hotswanreloadZZQ7"))
+    assertTrue("configuring the module must fail, not silently register a colliding leg: $thrown", thrown != null)
+    val messages = generateSequence(thrown) { it.cause }.mapNotNull { it.message }.joinToString(" | ")
+    assertTrue("the failure must be the base-name rejection: $messages", messages.contains("hotswanreloadZZQ7"))
   }
 
   @Test fun `THE WIRING — a safe base name still applies cleanly, and so does no base name at all`() {
     // The non-regression half: the validation must be invisible on every path that exists today.
     val ok = Files.createTempDirectory("hotswan-basename-ok").toFile()
     File(ok, "gradle.properties").writeText("hotswanIosBaseName=hotswanreloadmso10n1y3\n")
-    InterpreterCompilerGradlePlugin().apply(ProjectBuilder.builder().withProjectDir(ok).build())
+    val okProject = ProjectBuilder.builder().withProjectDir(ok).build()
+    InterpreterCompilerGradlePlugin().apply(okProject)
+    (okProject as ProjectInternal).evaluate()
 
     val absent = Files.createTempDirectory("hotswan-basename-absent").toFile()
-    InterpreterCompilerGradlePlugin().apply(ProjectBuilder.builder().withProjectDir(absent).build())
+    val absentProject = ProjectBuilder.builder().withProjectDir(absent).build()
+    InterpreterCompilerGradlePlugin().apply(absentProject)
+    (absentProject as ProjectInternal).evaluate()
   }
 }

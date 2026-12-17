@@ -17,11 +17,13 @@ package com.skydoves.compose.hotswan.interpreter.compiler.gradle
 
 import com.skydoves.compose.hotswan.interpreter.compiler.gradle.asm.ClassFileAsmUtils
 import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFile
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.tasks.CompileClasspath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFiles
@@ -54,7 +56,8 @@ import java.util.zip.Deflater
  *     the copy keeps where no dispatcher serves the class) replaces the original in the APK. The original state
  *     machine is what the runtime registers in its `ClassTable`, so the coroutine resumes through the interpreter
  *     and the lambda is hot-reloadable.
- *  3. Rewrites the hoisted `@Composable` lambda bodies of `ComposableSingletons$<File>Kt` to dispatch stubs.
+ *  3. Rewrites the hoisted `@Composable` lambda bodies of `ComposableSingletons$<File>Kt` to dispatch stubs, each
+ *     keeping its compiled body behind the `Interpreter.dispatchReady` guard ([keepCompiledBodies]).
  *
  * `_INTERP`-nested classes with a real ART superclass are renamed and kept instead of stripped (see `consider`).
  * That carve-out has a JVM/desktop twin, [RestoreNestedInterpClassesTask], because this transform runs only on an
@@ -95,6 +98,26 @@ public abstract class HotswanClassTransformTask : DefaultTask() {
   @get:Input
   public abstract val dispatchRewriteEnabled: Property<Boolean>
 
+  /**
+   * Keep each hoisted lambda body's compiled code in a private twin behind an `Interpreter.dispatchReady` guard, as the
+   * compiler plugin does for a rewritten function, so the lambda runs as compiled where no dispatcher serves its holder:
+   * a local unit test, Robolectric included (#88). On unless `-Photswan.keepCompiledBodies=false`, the same A/B
+   * switch as the compiler plugin's; off, a body is the bare dispatch it was before.
+   */
+  @get:Input
+  public abstract val keepCompiledBodies: Property<Boolean>
+
+  /**
+   * The classpath the module compiled against. The guard calls `Interpreter.dispatchReady`, so the bodies are kept only
+   * where the `Interpreter` on it declares that method ([SuspendLambdaShimRewriteTask.runtimeDeclaresDispatchReady]).
+   */
+  @get:CompileClasspath
+  public abstract val compileClasspath: ConfigurableFileCollection
+
+  init {
+    keepCompiledBodies.convention(true)
+  }
+
   /** The single output jar AGP feeds into DEX. */
   @get:OutputFile
   public abstract val outputJar: RegularFileProperty
@@ -106,6 +129,11 @@ public abstract class HotswanClassTransformTask : DefaultTask() {
 
     val enabled = dispatchRewriteEnabled.get()
     val shimRoot = coroutineShimDir.orNull?.asFile?.takeIf { it.isDirectory }
+    // Asked only when a holder is rewritten, so a module without hoisted lambdas scans no classpath.
+    val keepCompiledAnswer = lazy {
+      keepCompiledBodies.get() && SuspendLambdaShimRewriteTask.runtimeDeclaresDispatchReady(compileClasspath.files)
+    }
+    val keepCompiled by keepCompiledAnswer
 
     // Every class/resource entry across all inputs, keyed by entry path. Last writer wins on a collision
     // (not expected for project classes); the final entry set is sorted before writing.
@@ -191,13 +219,14 @@ public abstract class HotswanClassTransformTask : DefaultTask() {
       // instance, the `MethodHandle` resolves against the DEX-resident class, not through `Interpreter.dispatch`, so
       // an edited body would keep running the old bytecode. Each hoisted-lambda-body method is rewritten here to an `Interpreter.dispatch` stub, mirroring
       // the in-place rewrite for user classes. The verbatim bytes still ship via `BytecodeExtractorTask` into the
-      // interpreter baseline, so dispatch resolves to the original body, and a reload pushes the new class.
+      // interpreter baseline, so dispatch resolves to the original body, and a reload pushes the new class. The
+      // compiled body this copy keeps ([keepCompiledBodies]) exists only here, so neither of those changes.
       if (enabled && normalized.endsWith(".class")) {
         val internalName = normalized.removeSuffix(".class")
         if (ClassFileAsmUtils.isComposableSingletonsClass(internalName)) {
           val bodyMethods = ClassFileAsmUtils.hoistedLambdaBodyMethods(raw)
           if (bodyMethods.isNotEmpty()) {
-            collected[normalized] = ClassFileAsmUtils.rewriteMethodBodiesToDispatch(raw, bodyMethods)
+            collected[normalized] = ClassFileAsmUtils.rewriteMethodBodiesToDispatch(raw, bodyMethods, keepCompiledBodies = keepCompiled)
             return
           }
         }
@@ -271,9 +300,20 @@ public abstract class HotswanClassTransformTask : DefaultTask() {
       logger.lifecycle(
         "[HotSwan v2] transformed ${collected.size} class/resource entries " +
           "(stripped *_INTERP.class; substituted coroutine-impl shims from " +
-          "${shimRoot ?: "<none>"}) → $out.",
+          "${shimRoot ?: "<none>"}" + (if (keepCompiledAnswer.isInitialized()) "; ${keptCompiledNote(keepCompiled)}" else "") +
+          ") → $out.",
       )
     }
+  }
+
+  /** Says whether the hoisted lambda bodies kept their compiled code, and why not when they did not. */
+  private fun keptCompiledNote(keepCompiled: Boolean): String = when {
+    keepCompiled -> "hoisted composable lambdas keep their compiled bodies behind the dispatch guard"
+    !keepCompiledBodies.get() -> "hoisted composable lambdas keep no compiled bodies (-Photswan.keepCompiledBodies=false)"
+    else ->
+      "hoisted composable lambdas keep no compiled bodies: the interpreter-runtime this module compiles against has " +
+        "no Interpreter.dispatchReady (older than this plugin); use the interpreter-runtime version that matches the " +
+        "HotSwan Gradle plugin"
   }
 
   internal companion object {

@@ -115,13 +115,15 @@ internal class Adb(val path: String) {
   fun density(serial: String): Int? =
     Regex("(\\d+)\\s*$").find(shell(serial, "wm density").text.trim().lines().last())?.groupValues?.get(1)?.toIntOrNull()
 
-  fun launchActivity(serial: String, packageName: String): String? {
-    val out = shell(
-      serial,
-      "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER ${Proc.shellQuote(packageName)}",
-    ).text
-    return out.lines().map { it.trim() }.lastOrNull { it.contains('/') && !it.startsWith("No activity") }
-  }
+  /**
+   * [packageName]'s enabled MAIN activities in [category] as the package manager ranks them, read with
+   * [parseLauncherActivities]: a filter that also has the DEFAULT category first, then manifest order, aliases in
+   * place. `resolve-activity` cannot be used: with two launchers (LeakCanary adds one) it answers with the chooser.
+   */
+  fun queryLauncherActivities(serial: String, packageName: String, category: String = LAUNCHER): ProcResult = shell(
+    serial,
+    "cmd package query-activities --brief -a android.intent.action.MAIN -c $category " + Proc.shellQuote(packageName),
+  )
 
   fun tap(serial: String, x: Int, y: Int) = shell(serial, "input tap $x $y")
 
@@ -213,6 +215,56 @@ internal class Adb(val path: String) {
       }
       return null
     }
+
+    /**
+     * The `<package>/<class>` lines of a `query-activities --brief` answer that belong to [packageName], in the order
+     * printed. The first is the activity HotSwan starts, in the CLI and the IDE alike. Every other line (the count,
+     * `Activity #0:`, `priority=…`, `No activities found`, the chooser `android/…ResolverActivity` of a
+     * `resolve-activity` answer) is not one of the app's components.
+     *
+     * Android Studio's "Default Activity" lists every `<activity>` before any `<activity-alias>`; manifest order is
+     * kept here, so an app whose own launcher is an alias is not passed over for a library's activity.
+     */
+    internal fun parseLauncherActivities(output: String, packageName: String): List<String> = output.lineSequence()
+      .map { it.trim() }
+      .filter { COMPONENT.matches(it) && it.substringBefore('/') == packageName }
+      .toList()
+
+    /** The launcher category asked first. */
+    internal const val LAUNCHER = "android.intent.category.LAUNCHER"
+
+    /**
+     * The category asked when [LAUNCHER] lists nothing: a TV app's launcher filter has MAIN and LEANBACK_LAUNCHER, often
+     * without LAUNCHER, and a filter matches only when it has every category the intent names.
+     */
+    internal const val LEANBACK_LAUNCHER = "android.intent.category.LEANBACK_LAUNCHER"
+
+    /**
+     * `pkg/class` for `--activity`, which names a class of [packageName], the application ID: a fully qualified class
+     * name, or `.Name`, which `am` reads relative to the application ID and not the namespace (with the suffix `.debug`,
+     * `.Main` names `com.x.debug.Main`, not `com.x.Main`). A `pkg/class` value is kept when it is [packageName]'s, and
+     * `null` when it names another app.
+     */
+    internal fun launchComponent(packageName: String, activity: String): String? = when {
+      '/' !in activity -> "$packageName/$activity"
+      activity.substringBefore('/') == packageName -> activity
+      else -> null
+    }
+
+    /**
+     * Why `am start` did not start the activity, or `null`. A missing activity exits 0 and says so on an `Error` line;
+     * a refused one (not exported) exits 255 with an exception line above its stack trace.
+     */
+    internal fun amStartError(output: String): String? {
+      val lines = output.lines().map { it.trim() }
+      return lines.firstOrNull { it.startsWith("Error:") }
+        ?: lines.firstOrNull { it.startsWith("Error") }
+        ?: lines.firstOrNull { EXCEPTION_LINE.matches(it) }
+    }
+
+    private val EXCEPTION_LINE = Regex("(?:[A-Za-z_][\\w$]*\\.)+[A-Z][\\w$]*(?:Exception|Error): .*")
+
+    private val COMPONENT = Regex("[^\\s/]+/[^\\s/]+")
 
     internal fun parseHotswanPort(raw: String): Int? =
       raw.trim().toIntOrNull()?.takeIf { it in 1024..65535 }

@@ -46,13 +46,14 @@ import javax.inject.Inject
  * The patterns are applied by `ClassSplitter` in the compiler plugin, whose matcher is the single source of truth.
  *
  * Where to configure it: in the module you apply HotSwan to. The Compose modules its propagation reaches follow that
- * module's [excludePatterns] and [instrumentObjects], which say which classes are instrumented (see [inheritFrom]).
- * The other options apply to the module that sets them; most of the switches take a `hotswan.<option>` Gradle property
- * that sets every module. Two more routes reach every module:
+ * module's [excludePatterns] and [instrumentObjects], which say which classes are instrumented, and [iosEnabled], which
+ * says whether their iOS targets are touched at all (see [inheritFrom]). The other options apply to the module that
+ * sets them; most of the switches take a `hotswan.<option>` Gradle property that sets every module. Two more routes
+ * reach every module:
  *  - `gradle.properties`, which every module reads, also under Gradle isolated projects (where one module cannot read
  *    another's settings, so nothing follows the applying module). `hotswan.excludePatterns` takes a comma-separated
- *    list that every module's [excludePatterns] starts from; `hotswan.instrumentObjects` and `hotswan.debugOnly` set
- *    those flags:
+ *    list that every module's [excludePatterns] starts from; `hotswan.instrumentObjects`, `hotswan.iosEnabled` and
+ *    `hotswan.debugOnly` set those flags:
  *    ```properties
  *    hotswan.excludePatterns=com.example.storage.**,com.example.legacy.*
  *    ```
@@ -248,6 +249,31 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
   public abstract val desktopEnabled: Property<Boolean>
 
   /**
+   * Whether HotSwan touches this module's iOS targets. Default `true`.
+   *
+   * `false` leaves every Kotlin/Native target of the module as it is without HotSwan: no `interpreter-runtime-ios`
+   * dependency or framework `export`, no compiler plugin or compiler argument on a Kotlin/Native compile, no iOS reload,
+   * dynamic-cache, resident or device task, and nothing hooked onto the Xcode build. Android and Desktop are unaffected,
+   * so a Kotlin Multiplatform library HotSwan reaches for its Android target keeps building a plain iOS framework.
+   * Asking for one of the module's iOS tasks by path then fails with a message naming this option. It is read once,
+   * after the module's build script and that of the module it follows have run, so where the block sits does not
+   * matter. A module that got HotSwan another way (its own build file, a convention plugin, the settings plugin) and
+   * that Gradle configures before the module it follows cannot wait for it, and a value set in an `afterEvaluate` comes
+   * too late; the module then warns that the change had no effect.
+   *
+   * ```kotlin
+   * hotSwanCompiler {
+   *   iosEnabled.set(false)
+   * }
+   * ```
+   *
+   * Set it in the module you apply HotSwan to: the modules its propagation reaches follow it, as they follow
+   * [instrumentObjects] (see [inheritFrom]), and a module's own `.set(...)` wins. Under Gradle isolated projects, where
+   * no module can read another's block, the Gradle property `hotswan.iosEnabled=false` sets every module.
+   */
+  public abstract val iosEnabled: Property<Boolean>
+
+  /**
    * Opt-out for the iOS simulator pass that promotes serializable `remember` to `rememberSaveable`. Default: `true`.
    *
    * When `true`, `:interpreter-compiler-pre` is attached to every iOS simulator `main` compile in promote-only mode, so
@@ -352,14 +378,19 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
    * plugin): every module propagation reaches follows. Lazy, because the applier's block usually runs after
    * propagation has reached this module.
    *
-   * What follows is what says which classes are instrumented, a decision for the whole app:
+   * What follows is what says which classes are instrumented, and whether the iOS targets are touched at all, a
+   * decision for the whole app:
    *  - [excludePatterns]: the applier's patterns beyond [seeded] (the `hotswan.excludePatterns` patterns, which this
    *    module already has) are added to this module's list, so its own [exclude] adds a pattern without dropping the
    *    applier's. A pattern names classes, not a module, so one that matches nothing here costs nothing.
    *  - [instrumentObjects], as a convention, so this module's own `.set(...)` still wins.
+   *  - [iosEnabled], as a convention too. A library propagation reached has no `hotSwanCompiler { }` of its own, so an
+   *    Android app that wants its libraries' iOS frameworks left alone can only say it here (#90).
    *
-   * Both are read only when a compilation asks, which is why this can be wired after the module's `apply()`, also on
-   * a module Gradle configured before the applier. An option read while configuring cannot follow this way.
+   * The first two are read only when a compilation asks, which is why this can be wired after the module's `apply()`,
+   * also on a module Gradle configured before the applier. [iosEnabled] decides what is registered while configuring,
+   * so it is read once, after this module's and the applier's build scripts ran
+   * ([InterpreterCompilerGradlePlugin.settleIos]). Any other option read while configuring cannot follow this way.
    *
    * The rest is for the module that sets it: [debugOnly] (`false` instruments release builds, and a library shared by
    * two app modules would carry HotSwan into the release build of the one that did not ask), [dispatchRewriteEnabled]
@@ -370,6 +401,7 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
   internal fun inheritFrom(applier: InterpreterExtension, seeded: Provider<List<String>>) {
     excludePatterns.addAll(applier.excludePatterns.zip(seeded) { patterns, seed -> patterns - seed.toSet() })
     instrumentObjects.convention(applier.instrumentObjects)
+    iosEnabled.convention(applier.iosEnabled)
   }
 
   internal companion object {

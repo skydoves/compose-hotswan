@@ -254,7 +254,7 @@ internal class StatusCommand(private val s: Session) {
 internal class RunCommand(private val s: Session) {
   fun run(): Int {
     val args = s.args
-    args.requireKnown("run", setOf("module", "variant", "no-build", "app", "timeout", "refresh", "journey"))
+    args.requireKnown("run", setOf("module", "variant", "no-build", "app", "timeout", "refresh", "journey", "activity"))
     val out = s.out
     val root = s.requireRoot()
     val ws = s.requireWorkspace()
@@ -349,10 +349,16 @@ internal class RunCommand(private val s: Session) {
     if (!adb.isInstalled(device.serial, pkg)) {
       throw CliFailure(ExitCode.NOT_READY, "$pkg is not installed on ${device.serial}.", "Run `hotswan run` without --no-build to install it.")
     }
+    // --activity is remembered per app once it started, as --variant is per module, so `reload --restart` (which
+    // runs `run`) starts the same one; --activity= forgets it.
+    val givenActivity = args.value("activity")?.trim()
+    if (givenActivity?.isEmpty() == true) ws.setConfig("activity:$pkg", null)
+    val activity = givenActivity?.ifEmpty { null } ?: ws.config("activity:$pkg")
     adb.shell(device.serial, "am force-stop ${Proc.shellQuote(pkg)}")
     // Read before launching: a crash in Application.onCreate happens while `am start -W` is still waiting.
     val launchedAt = adb.deviceEpochSeconds(device.serial)
-    launch(adb, device.serial, pkg)
+    val component = launch(adb, device.serial, pkg, activity)
+    if (!givenActivity.isNullOrEmpty()) ws.setConfig("activity:$pkg", givenActivity)
     ws.setConfig("app", pkg)
     ws.setState(mapOf("device" to device.serial))
     // Wait for the app's HotSwan server, the thing a reload needs, not just the activity. A process that is
@@ -406,6 +412,7 @@ internal class RunCommand(private val s: Session) {
     val journeyOk = journey?.second?.ok ?: true
     out.emit("run", journeyOk, if (journeyOk) ExitCode.OK else ExitCode.NOT_FOUND) {
       put("app", pkg)
+      put("activity", component)
       put("device", device.serial)
       installTask?.let { put("task", it) }
       put("elapsedMs", elapsed)
@@ -435,23 +442,6 @@ internal class RunCommand(private val s: Session) {
     return ExitCode.OK
   }
 
-  /**
-   * Starts [pkg]'s launcher activity. When the package resolves to no single launcher (two launcher entries,
-   * as a debug tool adds, make `resolve-activity` answer with the chooser), `monkey` starts the app's default
-   * one, as the IDE does.
-   */
-  private fun launch(adb: Adb, serial: String, pkg: String) {
-    val component = adb.launchActivity(serial, pkg)?.takeUnless { it.startsWith("android/") }
-    if (component != null) {
-      val r = adb.shell(serial, "am start -W -n ${Proc.shellQuote(component)}", 30_000)
-      if (r.ok && !r.text.contains("Error")) return
-    }
-    val monkey = adb.shell(serial, "monkey -p ${Proc.shellQuote(pkg)} -c android.intent.category.LAUNCHER 1", 30_000)
-    if (!monkey.ok || monkey.text.contains("No activities found")) {
-      throw CliFailure(ExitCode.FAILED, "Could not launch $pkg: ${monkey.text.trim().lines().lastOrNull().orEmpty()}", "Is it an app with a launcher activity?")
-    }
-  }
-
   /** The `AndroidRuntime` crash block(s) of [pkg] in a crash-buffer dump. */
   private fun crashBlockFor(lines: List<String>, pkg: String): List<String> {
     val pids = lines.filter { it.contains("Process: $pkg,") }.mapNotNull { LogCapture.pidOf(it) }.toSet()
@@ -470,6 +460,60 @@ internal class RunCommand(private val s: Session) {
     val wanted = variant?.lowercase()
     return (parsed.filter { wanted == null || it.third?.lowercase() == wanted }.ifEmpty { parsed.filter { it.third?.endsWith("ebug") == true } })
       .maxByOrNull { it.first.lastModified() }?.second
+  }
+
+  companion object {
+    /**
+     * Starts [activity] (`--activity`), else [pkg]'s first launcher activity ([Adb.parseLauncherActivities]): the app's
+     * own even when a debug tool such as LeakCanary adds a second launcher, and a TV app's first LEANBACK_LAUNCHER one
+     * when it has no LAUNCHER one ([Adb.LEANBACK_LAUNCHER]). Returns the component started.
+     *
+     * Never `monkey`: with two launchers it picks one at random, and on a device without hardware keys it exits 251
+     * ("SYS_KEYS has no physical keys") and starts nothing.
+     */
+    internal fun launch(adb: Adb, serial: String, pkg: String, activity: String?): String {
+      val component = if (activity != null) {
+        Adb.launchComponent(pkg, activity) ?: throw CliFailure(
+          ExitCode.USAGE,
+          "--activity $activity is not an activity of $pkg.",
+          "Pass ${activityForms(pkg)}: `hotswan run --activity <class>`.",
+        )
+      } else {
+        val query = adb.queryLauncherActivities(serial, pkg)
+        Adb.parseLauncherActivities(query.text, pkg).firstOrNull()
+          ?: Adb.parseLauncherActivities(adb.queryLauncherActivities(serial, pkg, Adb.LEANBACK_LAUNCHER).text, pkg).firstOrNull()
+          ?: throw CliFailure(
+            ExitCode.FAILED,
+            "Found no launcher activity of $pkg on $serial: " +
+              (query.failureSummary() ?: query.text.trim().lines().lastOrNull { it.isNotBlank() } ?: "no answer"),
+            "Name the activity to start with `hotswan run --activity <class>` (remembered for this app): " +
+              "${activityForms(pkg)}.",
+          )
+      }
+      val r = adb.shell(serial, "am start -W -n ${Proc.shellQuote(component)}", 30_000)
+      // A `-W` that times out has sent the intent and only waits for the activity to report back (an app that
+      // crashes at launch on Android 8 never does); the server wait after this reports a crash with its stack.
+      val error = Adb.amStartError(r.text + "\n" + r.stderr) ?: r.failureSummary().takeUnless { r.timedOut }
+      if (error != null) {
+        throw CliFailure(
+          ExitCode.FAILED,
+          "Could not start $component: $error",
+          when {
+            // The applicationIdSuffix trap: `.Main` of `com.x.debug` is `com.x.debug.Main`, not the namespace's class.
+            activity?.startsWith('.') == true ->
+              "`$activity` is relative to the application ID $pkg, not the namespace: pass the activity's fully " +
+                "qualified class name, or forget the remembered one with `hotswan run --activity=`."
+            activity != null -> "Check --activity, or forget the remembered one with `hotswan run --activity=`."
+            else -> "Name the activity to start with `hotswan run --activity <class>`: ${activityForms(pkg)}."
+          },
+        )
+      }
+      return component
+    }
+
+    /** What `--activity` accepts ([Adb.launchComponent]), worded for a remedy. */
+    private fun activityForms(pkg: String): String =
+      "a fully qualified class name, or `.Name` relative to the application ID $pkg, not the namespace"
   }
 }
 

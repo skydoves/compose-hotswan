@@ -101,6 +101,9 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
           .map { v -> v.toBoolean() }
           .orElse(true),
       )
+      // Whether HotSwan touches the module's iOS (Kotlin/Native) targets at all. Default on; opt out with
+      // `hotSwanCompiler { iosEnabled.set(false) }` or `-Photswan.iosEnabled=false`. Read once, by [settleIos].
+      it.iosEnabled.convention(iosEnabledProperty(target).orElse(true))
       // Promote serializable iOS simulator `remember` to `rememberSaveable` so state survives a reload.
       // Default on; opt out with `hotSwanCompiler { iosPromoteRemember.set(false) }` or
       // `-Photswan.iosPromoteRemember=false`. Governs only registerIosRememberPromotePass.
@@ -331,21 +334,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
           )
         }
       }
-      // iOS: auto-wire `:interpreter-runtime-ios` onto the module's iOS targets so the root-wrap pass's
-      // callee-swap target (`HotSwanReloadableRoot` / `hotSwanComposeUIViewController`), the savers the
-      // promote pass emits, and the `HotSwanReloadContainer` factory the Swift host embeds all resolve.
+      // The iOS runtime, and this plugin order on Kotlin/Native compiles, come with the other iOS hooks ([settleIos]).
       //
-      // `api`, not `implementation`: the Swift host calls
-      // `HotSwanReloadContainerKt.hotSwanReloadContainerViewController(...)`, so the container must be
-      // `export`ed into the framework's ObjC header, and KGP requires an exported dependency to be `api`.
-      //
-      // Skipped when the module already declares it; a module without iOS targets is unaffected.
-      if (needsRuntime && !alreadyHasInterpreterRuntimeIos(target)) {
-        // The `api` dependency and the framework `export` are applied by one function under one predicate so
-        // they cannot diverge. See [registerIosRuntimeAutoWire] for why this is not `iosMainApi`, and
-        // [iosRuntimeVersionFor] for why the version is not a constant.
-        registerIosRuntimeAutoWire(target)
-      }
       // Adds :interpreter-compiler-pre and orders the compiler plugins `pre > Compose > main`.
       //
       // The pre-pass wraps every `@Composable` call site in `key(stableKey) { call() }` before Compose lowers
@@ -387,10 +377,9 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
             ) {
               return@configureEach
             }
-            task.compilerOptions.freeCompilerArgs.addAll(
-              "-Xcompiler-plugin-order=$PRE_COMPILER_PLUGIN_ID>$COMPOSE_COMPILER_PLUGIN_INTERNAL_ID",
-              "-Xcompiler-plugin-order=$COMPOSE_COMPILER_PLUGIN_INTERNAL_ID>$COMPILER_PLUGIN_ID",
-            )
+            // A Kotlin/Native compile gets them from [settleIos], only when the module's iOS targets are wired.
+            if (task is org.jetbrains.kotlin.gradle.tasks.KotlinNativeCompile) return@configureEach
+            task.compilerOptions.freeCompilerArgs.addAll(COMPILER_PLUGIN_ORDER_ARGS)
           }
       }
     }
@@ -427,6 +416,9 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
       propagateToSubprojects(target)
       registerCapturePreviewsTask(target)
     }
+    // iOS: every Kotlin/Native hook HotSwan has, or none of them ([InterpreterExtension.iosEnabled]), decided once
+    // the value is final. Before the block below, which reads the decision. See [settleIos].
+    target.whenEvaluated { settleIos(this) }
     // The same propagation for the iOS entry-point module, which no `com.android.application` callback can
     // reach. Deferred to `whenEvaluated` because the signal is a framework binary declared in the consumer's
     // `kotlin { }` block ([ownsIosFrameworkBinary]). Android application modules are skipped here so a project
@@ -442,34 +434,100 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         }
       }
     }
+    super.apply(target)
+  }
+
+  /**
+   * The module's one iOS decision ([InterpreterExtension.iosEnabled]). On, it wires every Kotlin/Native hook below:
+   * the iOS runtime, the compiler passes and plugin order on native compiles, the reload, dynamic-cache, resident and
+   * device tasks, and the Xcode build hooks. Off, it wires none of them, so the module's native compiles, framework
+   * links and Xcode build are what they are without HotSwan, while its Android and Desktop targets stay instrumented
+   * (#90). One gate rather than a check per hook, so no hook can be left out of the opt-out.
+   *
+   * Taken once the value is final: after the module's build script (its `hotSwanCompiler { }` block usually follows
+   * the `kotlin { }` block whose targets these hooks wire, which is why they are no longer registered as the targets
+   * are declared), and, for a module propagation reached, after the build script of the module it follows. Gradle may
+   * have configured such a module first; it then waits here until [propagateToSubprojects] has made it follow
+   * ([followApplier]) and that module's build script has run. The decision is recorded under [IOS_DECISION_KEY].
+   */
+  internal fun settleIos(project: Project) {
+    val extras = project.extensions.extraProperties
+    if (extras.has(IOS_DECISION_KEY)) return
+    if (extras.has(PROPAGATED_MARKER) && !extras.has(FOLLOWS_APPLIER_KEY)) {
+      extras.set(IOS_PENDING_KEY, true)
+      return
+    }
+    val enabled = iosEnabled(project)
+    extras.set(IOS_DECISION_KEY, enabled)
+    // A value set after this read has no effect; say so rather than leave the build looking as if it had. The task
+    // graph is ready once every module's build script and `afterEvaluate` ran, so the value is final there.
+    project.gradle.taskGraph.whenReady {
+      iosEnabledChangedAfterDecisionWarning(project.path, enabled, iosEnabled(project))?.let { project.logger.warn(it) }
+    }
+    if (!enabled) {
+      // Gradle would answer "task not found", which says nothing about why. The requested paths are the root build's.
+      val treePath = runCatching { project.buildTreePath }.getOrDefault(project.path)
+      requestedIosTaskWhileDisabled(treePath, requestedTaskNames(project.gradle))?.let { requested ->
+        throw GradleException(iosDisabledTaskRefusal(project.path, requested))
+      }
+      project.logger.info("hotswan: ${project.path} leaves its iOS targets as they are without HotSwan (`iosEnabled = false`).")
+      return
+    }
+    // The iOS runtime and the plugin order on native compiles, under the gates the Android runtime and the plugin
+    // order on the other compiles have in [apply].
+    val extension = project.extensions.getByType(InterpreterExtension::class.java)
+    val needsRuntime = extension.dispatchRewriteEnabled.get() || extension.literalPatching.getOrElse(false)
+    val wiresRuntime = needsRuntime && project.plugins.hasPlugin(COMPOSE_PLUGIN_ID)
+    // `:interpreter-runtime-ios` on the module's iOS targets, so the root-wrap pass's callee-swap target
+    // (`HotSwanReloadableRoot` / `hotSwanComposeUIViewController`), the savers the promote pass emits, and the
+    // `HotSwanReloadContainer` factory the Swift host embeds all resolve.
+    //
+    // `api`, not `implementation`: the Swift host calls
+    // `HotSwanReloadContainerKt.hotSwanReloadContainerViewController(...)`, so the container must be
+    // `export`ed into the framework's ObjC header, and KGP requires an exported dependency to be `api`.
+    //
+    // Skipped when the module already declares it; a module without iOS targets is unaffected. The `api` dependency
+    // and the framework `export` are applied by one function under one predicate so they cannot diverge. See
+    // [registerIosRuntimeAutoWire] for why this is not `iosMainApi`, and [iosRuntimeVersionFor] for why the version
+    // is not a constant.
+    if (wiresRuntime && !alreadyHasInterpreterRuntimeIos(project)) {
+      registerIosRuntimeAutoWire(project)
+    }
     // iOS simulator `remember` to `rememberSaveable` promotion. Runs on every iOS simulator `main` compile, not
     // only reload builds, so the positional save key matches across a warm restart.
     // See [registerIosRememberPromotePass].
-    registerIosRememberPromotePass(target)
+    registerIosRememberPromotePass(project)
     // Cross-module exit-registry aggregation (iOS simulator): passes the dependency projects' registrar names
     // to the entry module's `main` compile, so `HotSwanExitRegistry` knows cross-module exit targets before
     // the first op-stream. See [registerIosCrossModuleExitAggregation].
-    registerIosCrossModuleExitAggregation(target)
+    registerIosCrossModuleExitAggregation(project)
     // Kotlin/Native hot-reload passes (funKey prologue, reloadable adapter, literal wrap) on native `main`
     // compilations; the adapter passes default on for iOS simulator targets. See [registerM0ProloguePass].
-    registerM0ProloguePass(target)
+    registerM0ProloguePass(project)
     // iOS simulator warm-restart reload leg. Gated on `-PhotswanIosBaseName`; a normal build returns before
     // touching any Kotlin/Native DSL type. See [registerIosSimulatorReloadLeg].
-    registerIosSimulatorReloadLeg(target)
+    registerIosSimulatorReloadLeg(project)
     // iOS simulator dynamic-cache topology, on unless `-PhotswanIosDynamicCache=false`. See
     // [registerIosDynamicCacheLeg].
-    registerIosDynamicCacheLeg(target)
+    registerIosDynamicCacheLeg(project)
     // iOS simulator link-free fast reload leg. Always registered: it links nothing, so a constant buildId keeps
     // the configuration cache reusable. Adds only `hotswanReload<Target>Fast`. See [registerIosFastReloadLeg].
-    registerIosFastReloadLeg(target)
+    registerIosFastReloadLeg(project)
     // Feeds both reload legs the dependency projects' `op-stream-manifest.json`, so the fast leg's gate and the
     // socket push can see composables declared in a dependency module. Must run after both legs are registered
     // because it configures their tasks. See [registerIosCrossModuleOpStreamManifests].
-    registerIosCrossModuleOpStreamManifests(target)
+    registerIosCrossModuleOpStreamManifests(project)
     // Records what each Xcode simulator build links, so a relaunch can re-seed the instant-reload baseline from
     // the installed build instead of paying a full reload. See [registerIosXcodeBuildManifestCapture].
-    registerIosXcodeBuildManifestCapture(target)
-    super.apply(target)
+    registerIosXcodeBuildManifestCapture(project)
+    if (wiresRuntime) {
+      // Last, so these follow the arguments the hooks above add, as they did when every compile got them in [apply].
+      project.plugins.withId(KOTLIN_MULTIPLATFORM_PLUGIN_ID) {
+        project.tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinNativeCompile::class.java).configureEach { task ->
+          task.compilerOptions.freeCompilerArgs.addAll(COMPILER_PLUGIN_ORDER_ARGS)
+        }
+      }
+    }
   }
 
   /**
@@ -1290,12 +1348,11 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
     nativeTarget.binaries.withType(Framework::class.java).configureEach { framework ->
       if (framework.buildType != NativeBuildType.DEBUG) return@configureEach
       if (framework.name.startsWith(IOS_FRAMEWORK_NAME_PREFIX)) return@configureEach
-      // `framework.isStatic` is deliberately not flipped here. It would not stick (this action runs before the
-      // consumer's own `binaries.framework { isStatic = true }` block, so the consumer's value wins), and it is
-      // not needed: Xcode links whatever sits at the framework's output path, which is the dynamic framework
-      // this leg links there. The only thing `isStatic = false` would buy is KGP's embed step, and this topology
-      // cannot delegate embedding anyway, because Xcode has no build phase for the cache closure that ships
-      // beside the framework. [HotSwanIosDynamicCachePackageTask] embeds, relocates and signs all of it,
+      // `framework.isStatic` is deliberately not flipped here: the consumer's own `binaries.framework { }` block
+      // decides it, and it is not needed: Xcode links whatever sits at the framework's output path, which is the
+      // dynamic framework this leg links there. The only thing `isStatic = false` would buy is KGP's embed step,
+      // and this topology cannot delegate embedding anyway, because Xcode has no build phase for the cache closure
+      // that ships beside the framework. [HotSwanIosDynamicCachePackageTask] embeds, relocates and signs all of it,
       // however the consumer declared the binary.
 
       val frameworkTaskName = "hotswanIosDynamicFramework$targetCap"
@@ -1320,8 +1377,9 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
       // Captured as plain values: a Provider lambda closing over `framework` or `project` cannot be
       // stored in the configuration cache.
       val exportConfiguration = project.configurations.findByName(framework.exportConfigurationName)
-      // Not `framework.outputFile` read here: this `configureEach` runs before the consumer's own
-      // `binaries.framework { }` body, and `Framework.baseName` defaults to the project name, so an eager read
+      // Not `framework.outputFile` read here: this `configureEach` runs before the `binaries.framework { }` body of a
+      // framework added after the module's iOS decision ([settleIos]), and `Framework.baseName` defaults to the
+      // project name, so an eager read
       // would snapshot `<projectName>.framework` and ignore a `baseName` set later (for example
       // `baseName = "Shared"` in module `shared`), linking to a path Xcode never looks at and breaking the
       // consumer's Xcode build. KGP's link task carries the same path as a lazy output, which resolves after
@@ -1453,9 +1511,9 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
    * compiler-emitted registrar anyway. Only the reload framework is touched, never the consumer's own framework,
    * whose ObjC header a Swift host compiles against.
    *
-   * The `api` bucket is filled by the consumer's build script, and `afterEvaluate` cannot be registered from the
-   * `targets.configureEach` contexts this runs in, so the body defers to the link task's configuration. Every path is
-   * wrapped in `runCatching`. Only called under `-PhotswanIosBaseName`.
+   * The `api` buckets and the source-set hierarchy are complete only once every project is evaluated, so the body
+   * defers to the link task's configuration (see the notes at its end). Every path is wrapped in `runCatching`. Only
+   * called under `-PhotswanIosBaseName`.
    */
   private fun exportDependencyModulesOnReloadFramework(
     project: Project,
@@ -1809,6 +1867,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
    */
   private fun warnIosEntryModuleWithoutPropagation(project: Project) {
     if (project.extensions.extraProperties.has(PROPAGATED_MARKER)) return
+    // A module whose iOS targets HotSwan leaves alone has no iOS reload to miss anything ([settleIos]).
+    if (iosDecisionOf(project) == false) return
     // The settings plugin hands HotSwan to every Compose library, so this module is not alone.
     if (settingsPluginApplied(project)) return
     val targets = (project.extensions.findByName(KOTLIN_DSL_EXTENSION_NAME) as? KotlinTargetsContainer)
@@ -2002,6 +2062,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         // the settings plugin), the module follows this one's settings, so the result does not depend on the order
         // Gradle configures modules in (#69).
         followApplier(sub, appExtension)
+        // A module Gradle configured before this one waits for this module's block to take its iOS decision (#90).
+        if (sub.extensions.extraProperties.has(IOS_PENDING_KEY)) appProject.whenEvaluated { settleIos(sub) }
       }
     }
     // Force every subproject to be configured at the app's configuration time, so the `withPlugin` callbacks
@@ -2095,6 +2157,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
       instrumentObjects = extension.instrumentObjects.get(),
       seededInstrumentObjects = appProject.providers.gradleProperty("hotswan.instrumentObjects")
         .map { it.toBoolean() }.getOrElse(true),
+      iosEnabled = extension.iosEnabled.get(),
+      seededIosEnabled = iosEnabledProperty(appProject).getOrElse(true),
     )?.let { appProject.logger.warn(it) }
   }
 
@@ -2138,14 +2202,31 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
    * Like [Project.afterEvaluate], but runs the action inline when the project has already been evaluated
    * (common for propagated subprojects and convention-plugin setups), where `afterEvaluate` is ignored or throws.
    */
+  /**
+   * `hotswan.iosEnabled` as a Boolean. Strict, unlike `toBoolean()`: gradle.properties keeps a trailing space, and
+   * `true ` or a typo read as `false` would silently strip HotSwan from every iOS target.
+   */
+  private fun iosEnabledProperty(project: Project): org.gradle.api.provider.Provider<Boolean> =
+    project.providers.gradleProperty("hotswan.iosEnabled").map { raw ->
+      when (raw.trim().lowercase()) {
+        "true" -> true
+        "false" -> false
+        else -> throw org.gradle.api.GradleException(
+          "hotswan.iosEnabled must be true or false, got '$raw'. Set hotswan.iosEnabled=false in gradle.properties " +
+            "to leave the iOS targets without HotSwan, or remove the line to keep iOS reload.",
+        )
+      }
+    }
+
   private fun Project.whenEvaluated(action: Project.() -> Unit) {
     if (state.executed) {
       action()
       return
     }
-    // During this project's own `afterEvaluate` phase `executed` is still false, yet Gradle refuses another
-    // registration (`Project#afterEvaluate(Action) ... cannot be executed in the current context`). Running
-    // inline is correct there: the build script has finished, which is all the caller waits for.
+    // While this project's own `afterEvaluate` actions run, `executed` is still false. Gradle 9.5 accepts the
+    // registration there and runs it in a later batch of the same phase, still before the task graph is built; a
+    // Gradle that refuses it (`Project#afterEvaluate(Action) ... cannot be executed in the current context`) lands in
+    // the catches, where running inline is as correct: the build script has finished, which is all the caller waits for.
     try {
       afterEvaluate { action() }
     } catch (_: IllegalStateException) {
@@ -4808,6 +4889,68 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
     /** Extra-property key marking a module that already follows an applier. See [followApplier]. */
     private const val FOLLOWS_APPLIER_KEY: String = "com.skydoves.compose.hotswan.followsApplier"
 
+    /** Extra-property key holding a module's iOS decision once [settleIos] took it: whether its iOS targets are wired. */
+    private const val IOS_DECISION_KEY: String = "com.skydoves.compose.hotswan.iosDecision"
+
+    /** The iOS decision [settleIos] took for [project], or `null` before it took one. */
+    internal fun iosDecisionOf(project: Project): Boolean? =
+      project.extensions.extraProperties.let { if (it.has(IOS_DECISION_KEY)) it.get(IOS_DECISION_KEY) as? Boolean else null }
+
+    /** Extra-property key marking a module whose iOS decision waits for the module it follows. See [settleIos]. */
+    private const val IOS_PENDING_KEY: String = "com.skydoves.compose.hotswan.iosPending"
+
+    /**
+     * [InterpreterExtension.iosEnabled] of [project], `true` without the extension. Read to take the decision
+     * ([settleIos]) and to check that it did not change afterwards; whatever acts on it reads the decision
+     * ([iosDecisionOf]), so no two hooks can see two values.
+     */
+    internal fun iosEnabled(project: Project): Boolean =
+      project.extensions.findByType(InterpreterExtension::class.java)?.iosEnabled?.getOrElse(true) ?: true
+
+    /**
+     * The requested task that names one of [projectPath]'s HotSwan iOS tasks by path, or `null`. Only asked in a module
+     * whose iOS targets HotSwan leaves alone, where none of those tasks exist. A bare name selects the task in every
+     * module that has it, so it stays Gradle's to resolve.
+     */
+    internal fun requestedIosTaskWhileDisabled(projectPath: String, requested: List<String>): String? =
+      requestedTaskPathsWithoutOptions(requested).first.firstOrNull { name ->
+        val task = name.substringAfterLast(':')
+        val owner = when {
+          ':' !in name -> return@firstOrNull false
+          // `shared:hotswanReload...` is relative to the root project, where every invocation starts.
+          !name.startsWith(":") -> ":" + name.substringBeforeLast(':')
+          else -> name.substringBeforeLast(':').ifEmpty { ":" }
+        }
+        owner == projectPath && task.startsWith("hotswan") && "Ios" in task
+      }
+
+    /**
+     * Why [requested] cannot run in [projectPath], and the two ways out. The closing `[hotswan-ios-disabled <module>]`
+     * is what the IDE matches to leave the module out of its iOS leg instead of failing every save (with the Android
+     * leg in the same invocation); keep it verbatim and last.
+     */
+    internal fun iosDisabledTaskRefusal(projectPath: String, requested: String): String =
+      "hotswan: `$requested` cannot run: HotSwan leaves $projectPath's iOS targets as they are without it " +
+        "(`iosEnabled = false`, from a `hotSwanCompiler { }` block, the module it follows, or the Gradle property " +
+        "`hotswan.iosEnabled`), so that module has no HotSwan iOS task. To hot reload on the iOS simulator, set " +
+        "`iosEnabled` back to `true`; otherwise deselect the simulator in the HotSwan device list. " +
+        "[hotswan-ios-disabled $projectPath]"
+
+    /**
+     * The warning for a module whose `iosEnabled` changed after [settleIos] read it, `null` when it did not: a value set
+     * in an `afterEvaluate`, or one the module follows from a module Gradle configured after it, when it got HotSwan some
+     * other way than that module's propagation (its own build file, a convention plugin, the settings plugin) and so
+     * could not wait for it.
+     */
+    internal fun iosEnabledChangedAfterDecisionWarning(module: String, decided: Boolean, now: Boolean): String? {
+      if (decided == now) return null
+      val what = if (decided) "wired its iOS targets" else "left its iOS targets alone"
+      return "hotswan: $module $what, then its `iosEnabled` became `$now`: the value changed after HotSwan read it, " +
+        "once $module's build script had run (set in an `afterEvaluate`, or in the module $module follows when Gradle " +
+        "configured $module first). The change has no effect. Set `hotswan.iosEnabled=$now` in gradle.properties, " +
+        "which every module reads, or set `iosEnabled` in $module's own build script."
+    }
+
     /**
      * Makes [module], a module [propagateToSubprojects] reached, follow [applier]'s settings
      * ([InterpreterExtension.inheritFrom]), once. A module whose HotSwan copy came from another classloader has no
@@ -4846,11 +4989,14 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
       seededExcludePatterns: List<String>,
       instrumentObjects: Boolean,
       seededInstrumentObjects: Boolean,
+      iosEnabled: Boolean,
+      seededIosEnabled: Boolean,
     ): String? {
       val lines = listOfNotNull(
         excludePatterns.takeIf { (it - seededExcludePatterns.toSet()).isNotEmpty() }
           ?.let { "$PROP_EXCLUDE_PATTERNS=${it.distinct().joinToString(",")}" },
         instrumentObjects.takeIf { it != seededInstrumentObjects }?.let { "hotswan.instrumentObjects=$it" },
+        iosEnabled.takeIf { it != seededIosEnabled }?.let { "hotswan.iosEnabled=$it" },
       )
       if (lines.isEmpty()) return null
       return "hotswan: $applierPath's hotSwanCompiler { } applies to $applierPath only in this build. Under Gradle " +
@@ -5387,6 +5533,12 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
      */
     private const val COMPOSE_COMPILER_PLUGIN_INTERNAL_ID: String =
       "androidx.compose.compiler.plugins.kotlin"
+
+    /** Orders the compiler plugins `pre > Compose > main`; `-Xcompiler-plugin-order` takes one edge per flag. */
+    private val COMPILER_PLUGIN_ORDER_ARGS: List<String> = listOf(
+      "-Xcompiler-plugin-order=$PRE_COMPILER_PLUGIN_ID>$COMPOSE_COMPILER_PLUGIN_INTERNAL_ID",
+      "-Xcompiler-plugin-order=$COMPOSE_COMPILER_PLUGIN_INTERNAL_ID>$COMPILER_PLUGIN_ID",
+    )
 
     private const val ARTIFACT_GROUP_ID: String =
       "com.github.skydoves.compose.hotswan"

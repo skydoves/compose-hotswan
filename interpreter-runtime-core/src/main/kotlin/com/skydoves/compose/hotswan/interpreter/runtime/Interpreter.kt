@@ -82,12 +82,13 @@ public object Interpreter {
   /**
    * Whether [dispatch] can run a method of [internalName], bootstrapping a dispatcher if none is published yet. A
    * rewritten method asks this first and calls its compiled body (a private twin the compiler plugin keeps) when
-   * the answer is false; so does a coroutine shim, whose twin the Gradle plugin keeps.
+   * the answer is false; so do a coroutine shim and a hoisted composable lambda, whose twins the Gradle plugin keeps.
    *
    * False where nothing can publish a dispatcher: Android Studio's Compose Preview renders through layoutlib with
-   * no app and no baseline on its classpath (#30), and a plain JVM without the packaged baseline is
-   * the same case. The code then runs as compiled, which is what it would do without HotSwan. The failed bootstrap
-   * is remembered, so later calls cost one volatile read; a dispatcher published afterwards
+   * no app and no baseline on its classpath (#30), and a local unit test is the same case, plain JVM or
+   * Robolectric, since its classpath carries no baseline unless `-Photswan.unitTestBaseline=true` puts one there
+   * (#88; [servesPackagedBaseline]). The code then runs as compiled, which is what it would do without HotSwan.
+   * The failed bootstrap is remembered, so later calls cost one volatile read; a dispatcher published afterwards
    * (`installInterpreterBaselineDesktop()`) still wins.
    *
    * Also false for a class the published dispatcher cannot serve ([InterpreterDispatcher.serves]), whose dispatch
@@ -116,12 +117,13 @@ public object Interpreter {
       } catch (e: IllegalStateException) {
         if (onArt || desktopBaselineVisible()) throw e
         compiledBodiesOnly = true
-        HotLog.w(
+        // Info without the exception: this is the expected state of every local unit test and of Compose Preview,
+        // and the exception only says again that nothing could start.
+        HotLog.i(
           TAG_LITERAL,
-          "no HotSwan dispatcher could start in this process (as in Compose Preview, which has no app and no " +
-            "baseline): instrumented code runs as compiled and does not hot-reload here. First seen at " +
+          "HotSwan does not run in this process (no app and no baseline on its classpath, as in a local unit test or " +
+            "Compose Preview): instrumented code runs as compiled and does not hot-reload here. First seen at " +
             "'$internalName'.",
-          e,
         )
         return false
       }
@@ -139,6 +141,23 @@ public object Interpreter {
 
   /** Set once [dispatchReady]'s bootstrap failed off a device. */
   @Volatile private var compiledBodiesOnly: Boolean = false
+
+  /**
+   * Whether a platform shell may start serving the baseline its app packaged, in this process. Always on a device. Off
+   * one only where [classLoader] sees a HotSwan baseline index ([BaselineClassNaming.INDEX_RESOURCE_PATH]): Robolectric
+   * runs the Android shell on a desktop JVM over the app's merged assets, which hold the baseline, but a local unit
+   * test has nothing to hot reload, and interpreting its classes bypasses what changed them at run time, such as a
+   * MockK inline mock (#88). The build puts an index on a unit-test classpath only under
+   * `-Photswan.unitTestBaseline=true`, so that switch brings Robolectric's interpretation back with the plain JVM's.
+   */
+  @InternalHotSwanApi
+  @JvmStatic
+  public fun servesPackagedBaseline(classLoader: ClassLoader?): Boolean =
+    servesPackagedBaselineOn(ArtBridgePlatform.runsOnArt, classLoader)
+
+  /** [servesPackagedBaseline] with the runtime fixed by the caller, so a test on a desktop JVM can take the ART branch. */
+  internal fun servesPackagedBaselineOn(onArt: Boolean, classLoader: ClassLoader?): Boolean =
+    onArt || (classLoader != null && ClasspathBytesSource(classLoader).listNames().isNotEmpty())
 
   /**
    * Whether `ActivityThread.currentApplication()` returns the app yet. It does not while the Application's
@@ -206,9 +225,11 @@ public object Interpreter {
         "(no dispatcher published; neither the Android live-process self-bootstrap nor the host-JVM " +
         "classpath-baseline self-bootstrap resolved one). On Compose Desktop, call " +
         "installInterpreterBaselineDesktop() early in main(), before any instrumented code runs. " +
-        "In a LOCAL UNIT TEST (test<Variant>UnitTest) this means the packaged baseline " +
-        "(hotswan-v2/classes.index) is not on the test classpath — the HotSwan Gradle plugin wires it " +
-        "automatically from 2.0.0-beta05; on older versions upgrade the plugin.",
+        "In a local unit test (test<Variant>UnitTest) instrumented code runs as compiled, with no baseline on the " +
+        "classpath, unless -Photswan.unitTestBaseline=true puts one there. Without it, this call was built without " +
+        "its compiled body (-Photswan.keepCompiledBodies=false or -Photswan.keepCoroutineCompiledBodies=false, or an " +
+        "older HotSwan Gradle plugin): rebuild without those switches. With it, the baseline's class entries are not " +
+        "readable on this classpath (see the warning above).",
     )
   }
 

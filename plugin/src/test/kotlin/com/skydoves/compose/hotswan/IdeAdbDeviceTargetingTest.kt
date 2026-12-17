@@ -33,7 +33,7 @@ import java.io.File
  *  - `adb forward` exits 1 with *"more than one device/emulator"*, so the forward never happens and the
  *    push that follows dies on a connect error whose own remedy tells the user to check that very
  *    forward;
- *  - `am force-stop` / `monkey` on a `RESTART_REQUIRED` do the same, i.e. the restart silently does
+ *  - `am force-stop` / `am start` on a `RESTART_REQUIRED` do the same, i.e. the restart silently does
  *    nothing.
  *
  * Two rules, both pinned here:

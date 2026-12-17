@@ -63,7 +63,7 @@ internal class Args private constructor(
       "project", "device", "app", "module", "variant", "task", "target", "out", "max-width",
       "timeout", "since", "index", "text", "lines", "distance", "id", "tag", "desc", "udid", "bundle-id",
       "scale", "port", "for", "jar", "dir", "name", "delay", "debounce", "journey", "ios-entry",
-      "plugin-version",
+      "plugin-version", "activity",
     )
 
     val GLOBAL_OPTIONS: Set<String> = setOf("project", "device", "app", "json", "verbose", "no-color", "help", "quiet", "version")

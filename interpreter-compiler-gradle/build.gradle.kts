@@ -17,10 +17,33 @@ plugins {
   alias(libs.plugins.kotlin.jvm)
   `java-gradle-plugin`
   alias(libs.plugins.nexus.plugin)
+  alias(libs.plugins.shadow)
 }
 
 group = project.property("GROUP") as String
 version = project.property("VERSION_NAME") as String
+
+// Bundled into the published jar with ASM relocated (`shadowJar` below), and absent from its POM and Gradle module
+// metadata (#103). Every Gradle plugin of a build shares one buildscript classpath, so an ASM this plugin
+// declared took part in its conflict resolution and replaced AGP's own: 2.4.2's 9.11.1 beat AGP 9.5's 9.9, and ASM 9.11's
+// frame-computation limit failed AGP's instrumentation of library classes in `assembleRelease`. `:protocol` is bundled
+// too, because it declares ASM itself; it stays a separate artifact with its ASM for the app runtime.
+val shaded: Configuration by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  // Exactly the four modules below: their own dependencies (Kotlin, kotlinx.serialization) stay declared ones.
+  isTransitive = false
+  attributes {
+    attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
+    attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+    attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
+    attribute(Bundling.BUNDLING_ATTRIBUTE, objects.named(Bundling.EXTERNAL))
+  }
+}
+configurations.compileOnly { extendsFrom(shaded) }
+// The tests run the unrelocated classes against the same ASM; the TestKit builds run the shipped jar (see
+// `pluginUnderTestMetadata` below).
+configurations.testImplementation { extendsFrom(shaded) }
 
 dependencies {
   // `compileOnly`, not `implementation`: at `implementation` this artifact lands in the published POM at
@@ -35,7 +58,9 @@ dependencies {
   testImplementation(libs.kotlin.gradle.plugin.api)
   // The JVM protocol module carries the op-stream reload wire encoder used by the iOS socket fast path
   // (`Protocol.encodeOpStreamReloadRequest` / `Messages.OpStreamReloadRequest` / `OpStreamCodec`).
-  implementation(project(":protocol"))
+  shaded(project(":protocol"))
+  // `:protocol`'s own runtime dependency, declared here since `:protocol` is bundled.
+  implementation(libs.kotlinx.serialization.json)
   compileOnly(libs.agp.gradle)
   // The native-target DSL (`KotlinNativeTarget`, `binaries.framework { }`, `Framework`/`NativeBinary`,
   // `NativeBuildType`) lives in the full Kotlin Gradle plugin, not in `kotlin-gradle-plugin-api`.
@@ -46,10 +71,11 @@ dependencies {
   compileOnly("org.jetbrains.kotlin:kotlin-gradle-plugin:${libs.versions.kotlin.asProvider().get()}")
   // ASM for BytecodeExtractor (reads class names from the constant pool, renames Foo_INTERP to Foo) and
   // SuspendLambdaShimRewrite (replaces invokeSuspend/create/invoke bodies with Interpreter.dispatch). Both
-  // share `gradle/asm/ClassFileAsmUtils.kt`.
-  implementation(libs.asm)
-  implementation(libs.asm.tree)
-  implementation(libs.asm.commons)
+  // share `gradle/asm/ClassFileAsmUtils.kt`. The runtime's catalog version, so the build reads every class file the
+  // device reads; the plugin's own writers raise 9.11's compute limits (`ClassFileAsmUtils.newClassWriter`), and the
+  // bundled `:protocol` digest recomputes no frames. Bundle a third-party module only through this catalog bundle, which
+  // the third-party notices check reads as well.
+  shaded(libs.bundles.hotswan.gradle.shaded)
 
   testImplementation("junit:junit:4.13.2")
   // `LocalClassShimInterpreterTest` runs what the shim task writes on the real interpreter. Test-only, so the
@@ -124,6 +150,51 @@ gradlePlugin {
   }
 }
 
+// ── The published jar: this module, `:protocol` and ASM relocated (see `shaded` above) ──────────────────────────
+val shadedAsmPackage = "com.skydoves.compose.hotswan.shaded.asm"
+
+shadow {
+  // Otherwise Shadow adds the shaded jar to the `java` component as a second variant beside the plain one, and a
+  // consumer that asks for external bundling, as every buildscript classpath does, still gets the plain jar and ASM.
+  addShadowVariantIntoJavaComponent.set(false)
+}
+
+val shadowJar = tasks.named<com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar>("shadowJar") {
+  // The main artifact; the plain jar moves aside as `-plain` and is not published.
+  archiveClassifier.set("")
+  configurations.set(listOf(shaded))
+  relocate("org.objectweb.asm", shadedAsmPackage)
+  // ASM's module descriptor would make this jar claim to be the module `org.objectweb.asm`.
+  exclude("module-info.class", "META-INF/versions/**/module-info.class")
+  // The jar redistributes ASM (BSD), whose notice must travel with it.
+  into("META-INF") {
+    from(rootProject.file("LICENSE"))
+    from(rootProject.file("NOTICE"))
+    from(rootProject.file("THIRD-PARTY-NOTICES.txt"))
+  }
+}
+tasks.jar { archiveClassifier.set("plain") }
+
+// The notices must describe what the jar bundles before it is published. Not on `shadowJar` as in `:cli`: the tests,
+// TestKit and `:testbench` build this jar too, and the check resolves the IDE plugin's whole classpath every time.
+if (rootProject.findProject(":plugin") != null) {
+  tasks.withType<AbstractPublishToMaven>().configureEach { dependsOn(":plugin:verifyThirdPartyNotices") }
+}
+
+// The shaded jar replaces the plain one in both published variants, so the publication carries one jar, and
+// `ShadedPublicationTest` checks that the module metadata names it.
+listOf("apiElements", "runtimeElements").forEach { variant ->
+  configurations.named(variant) {
+    outgoing.artifacts.clear()
+    outgoing.artifact(shadowJar)
+  }
+}
+
+// TestKit builds load the jar a consumer gets, relocated classes included.
+tasks.pluginUnderTestMetadata {
+  pluginClasspath.setFrom(shadowJar, configurations.runtimeClasspath)
+}
+
 java {
   sourceCompatibility = JavaVersion.VERSION_17
   targetCompatibility = JavaVersion.VERSION_17
@@ -195,6 +266,37 @@ tasks.named<Test>("test") {
       hoistedShape.map { (name, files) -> "-Dhotswan.test.hoistedShape.$name=${files.asPath}" } +
         "-Dhotswan.test.hoistedShape.ceilingVersion=$ceilingVersion" +
         lineVersions.map { (name, version) -> "-Dhotswan.test.hoistedShape.$name=$version" }
+    },
+  )
+
+  // `ShadedPublicationTest` reads what this plugin and the settings plugin publish: the jar, and the POM and module
+  // metadata the publish tasks upload. The settings plugin is on the settings classpath, above every buildscript.
+  val settingsBuild = rootProject.layout.projectDirectory.dir("interpreter-settings-gradle/build")
+  val settingsJar = "libs/interpreter-settings-gradle-${project.version}.jar"
+  val protocolBuild = rootProject.layout.projectDirectory.dir("protocol/build")
+  val published = mapOf(
+    "gradlePlugin.jar" to shadowJar.flatMap { it.archiveFile },
+    "gradlePlugin.pom" to layout.buildDirectory.file("publications/pluginMaven/pom-default.xml"),
+    "gradlePlugin.module" to layout.buildDirectory.file("publications/pluginMaven/module.json"),
+    "settingsPlugin.jar" to provider { settingsBuild.file(settingsJar) },
+    "settingsPlugin.pom" to provider { settingsBuild.file("publications/pluginMaven/pom-default.xml") },
+    "settingsPlugin.module" to provider { settingsBuild.file("publications/pluginMaven/module.json") },
+    // `:protocol` is bundled, so its own dependencies must be declared here.
+    "protocol.pom" to provider { protocolBuild.file("publications/maven/pom-default.xml") },
+  )
+  dependsOn(
+    shadowJar,
+    "generatePomFileForPluginMavenPublication",
+    "generateMetadataFileForPluginMavenPublication",
+    ":interpreter-settings-gradle:jar",
+    ":interpreter-settings-gradle:generatePomFileForPluginMavenPublication",
+    ":interpreter-settings-gradle:generateMetadataFileForPluginMavenPublication",
+    ":protocol:generatePomFileForMavenPublication",
+  )
+  published.forEach { (name, file) -> inputs.file(file).withPropertyName("published.$name").withPathSensitivity(PathSensitivity.NONE) }
+  jvmArgumentProviders.add(
+    CommandLineArgumentProvider {
+      published.map { (name, file) -> "-Dhotswan.test.published.$name=${file.get().asFile.absolutePath}" }
     },
   )
 

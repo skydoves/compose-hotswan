@@ -124,6 +124,8 @@ private fun hasBaselineIndex(classLoader: ClassLoader): Boolean {
  * [desktopBootstrapLock] with `Interpreter.active == null`, so exactly one dispatcher is built.
  */
 private fun buildAndPublishDesktopBaseline(classLoader: ClassLoader): InterpreterDispatcher {
+  // Before [Interpreter.active] is published, which is when rewritten methods start asking (#91).
+  decideCompiledUntilEditedDesktop(classLoader)
   val classTable = ClassTable()
   val artBridge = ReflectionArtBridge(classLoader)
   // A pushed class that is already on the app classpath must not be shadowed as interpreter-resident,
@@ -138,6 +140,9 @@ private fun buildAndPublishDesktopBaseline(classLoader: ClassLoader): Interprete
       false
     }
   }
+  // Under `compiledUntilEdited` the build packages the install-time digests of each module's verbatim classes, so the
+  // first reload, which carries the whole module, can tell the ones it did not change (#91).
+  if (CompiledUntilEdited.enabled) DesktopInstalledDigests.wire(classTable, classLoader)
   val dispatcher = InterpreterDispatcher(classTable, artBridge)
 
   val source = ClasspathBytesSource(classLoader)
@@ -171,6 +176,115 @@ private fun buildAndPublishDesktopBaseline(classLoader: ClassLoader): Interprete
   Interpreter.active = dispatcher
   HotLog.i(TAG, "installed desktop interpreter baseline: $registered class(es)")
   return dispatcher
+}
+
+/**
+ * Decides [CompiledUntilEdited] from every [CompiledUntilEdited.OPTIONS_PATH] on [classLoader]'s classpath, one per
+ * instrumented module: on when any of them asks for it. A desktop build has no single app module to state the choice
+ * (Android's app packages it for every module), and a module packages the file only with the option on, so a module the
+ * option never reached cannot turn it off for the one that asked. `-Dhotswan.compiledUntilEdited=true|false` overrides
+ * it. An unreadable resource is logged and skipped.
+ */
+internal fun decideCompiledUntilEditedDesktop(classLoader: ClassLoader) {
+  val values = ArrayList<Boolean>()
+  val urls = runCatching { classLoader.getResources(CompiledUntilEdited.OPTIONS_PATH).toList() }
+    .onFailure { HotLog.w(TAG, "could not enumerate ${CompiledUntilEdited.OPTIONS_PATH}; trying a single read", it) }
+    .getOrDefault(emptyList())
+  urls.forEach { url ->
+    runCatching { url.openStream().use { it.readBytes().decodeToString() } }
+      .onFailure { HotLog.w(TAG, "could not read $url; skipped for compiledUntilEdited", it) }
+      .getOrNull()
+      ?.let(CompiledUntilEdited::packagedValue)
+      ?.let(values::add)
+  }
+  // A loader that overrides only `getResourceAsStream` lists nothing; read the one it serves, as
+  // [hasBaselineIndex] does for the baseline index.
+  if (urls.isEmpty()) {
+    runCatching { classLoader.getResourceAsStream(CompiledUntilEdited.OPTIONS_PATH)?.use { it.readBytes().decodeToString() } }
+      .onFailure { HotLog.w(TAG, "could not read ${CompiledUntilEdited.OPTIONS_PATH}; compiledUntilEdited counts as unset", it) }
+      .getOrNull()
+      ?.let(CompiledUntilEdited::packagedValue)
+      ?.let(values::add)
+  }
+  val packaged = if (values.isEmpty()) null else values.any { it }
+  val asking = values.count { it }
+  // Every instrumented module packages a baseline index, and its options file only with the option on.
+  val modules = maxOf(
+    values.size,
+    runCatching { classLoader.getResources(BaselineClassNaming.INDEX_RESOURCE_PATH).toList().size }.getOrDefault(0),
+  )
+  CompiledUntilEdited.decide(packaged, "${CompiledUntilEdited.OPTIONS_PATH} in $asking of $modules module(s)")
+  // The digests ship with the options file, so a module built with the option off has none.
+  if (CompiledUntilEdited.enabled && (packaged != true || asking < modules)) {
+    HotLog.w(
+      TAG,
+      (
+        if (packaged != true) {
+          "compiledUntilEdited is on through -D${CompiledUntilEdited.JVM_PROPERTY}, but this app was built with it off"
+        } else {
+          "compiledUntilEdited is on, but ${modules - asking} of $modules HotSwan module(s) on this classpath were built " +
+            "with it off"
+        }
+        ) +
+        ", so they packaged no install-time digests: the first reload that carries their classes cannot tell the ones " +
+        "you did not change, and every class then runs interpreted. To keep unedited code compiled, turn it on for " +
+        "every module (hotswan.compiledUntilEdited=true in gradle.properties) and run again.",
+    )
+  }
+}
+
+/**
+ * The install-time digests a desktop build packages with `compiledUntilEdited` on (#91), one pair of
+ * resources per module: what lets a reload tell a verbatim class it did not change from an edited one, as the APK's
+ * digest index does on Android. The first reload of a session carries the whole module; without them every verbatim
+ * class in it is shadow-registered as possibly changed, which under the option turns every class interpreted.
+ */
+internal object DesktopInstalledDigests {
+  /** `internalName sha256` lines; must match `PackageInterpAssetsTaskJvm.INSTALLED_DIGESTS_RESOURCE`. */
+  const val DIGESTS_RESOURCE: String = "hotswan-v2/installed-digests/classpath.sha256"
+
+  /** `internalName codeDigest` lines; must match `PackageInterpAssetsTaskJvm.INSTALLED_CODE_DIGESTS_RESOURCE`. */
+  const val CODE_DIGESTS_RESOURCE: String = "hotswan-v2/installed-digests/classpath.code"
+
+  /**
+   * Reads every module's digests on [classLoader] now and hands them to [classTable]. Now rather than on first use, as
+   * Android does: they must describe the classes this process started with, and a later build of the app can rewrite
+   * these resources in the directories it runs from.
+   */
+  fun wire(classTable: ClassTable, classLoader: ClassLoader) {
+    val digests = read(classLoader, DIGESTS_RESOURCE)
+    val codeDigests = read(classLoader, CODE_DIGESTS_RESOURCE)
+    classTable.setInstallDigestProbe { digests[it] }
+    classTable.setInstalledCodeDigestProbe { codeDigests[it] }
+    HotLog.i(TAG, "compiledUntilEdited: install-time digests of ${digests.size} verbatim class(es) read")
+  }
+
+  /**
+   * Every module's lines at [path], merged; an unreadable resource is logged and skipped. A loader that overrides only
+   * `getResourceAsStream` lists nothing, so the one it serves is read, as [decideCompiledUntilEditedDesktop] does.
+   */
+  internal fun read(classLoader: ClassLoader, path: String): Map<String, String> {
+    val texts = ArrayList<String>()
+    val urls = runCatching { classLoader.getResources(path).toList() }
+      .onFailure { HotLog.w(TAG, "could not enumerate $path; its classes count as unknown", it) }
+      .getOrDefault(emptyList())
+    for (url in urls) {
+      runCatching { url.openStream().use { it.readBytes().decodeToString() } }
+        .onFailure { HotLog.w(TAG, "could not read $url; its classes count as unknown", it) }
+        .getOrNull()?.let(texts::add)
+    }
+    if (urls.isEmpty()) {
+      runCatching { classLoader.getResourceAsStream(path)?.use { it.readBytes().decodeToString() } }
+        .onFailure { HotLog.w(TAG, "could not read $path; its classes count as unknown", it) }
+        .getOrNull()?.let(texts::add)
+    }
+    val out = HashMap<String, String>()
+    for (line in texts.asSequence().flatMap { it.lineSequence() }) {
+      val space = line.indexOf(' ')
+      if (space > 0) out[line.substring(0, space)] = line.substring(space + 1).trim()
+    }
+    return out
+  }
 }
 
 /**

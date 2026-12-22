@@ -102,8 +102,15 @@ internal object EffectRestarter {
      * not.
      */
     val captureChanged: List<HeldEffect> = emptyList(),
+    /**
+     * Edited effects whose block is the compiled twin's own class (`Foo$bar$hotswanCompiled$1`): under
+     * `compiledUntilEdited` (#91) the code compiled into the app started them before their file's first
+     * reload, and that class has no dispatch entry, so a restart would run the installed body again. They keep running
+     * it until Compose creates them again; the caller says so.
+     */
+    val startedCompiled: List<String> = emptyList(),
   ) {
-    val isEmpty: Boolean get() = restarted.isEmpty() && failed.isEmpty() && captureChanged.isEmpty()
+    val isEmpty: Boolean get() = restarted.isEmpty() && failed.isEmpty() && captureChanged.isEmpty() && startedCompiled.isEmpty()
   }
 
   /** An effect [Result.captureChanged] holds back: [label] names it and the fields that differ. */
@@ -143,6 +150,8 @@ internal object EffectRestarter {
      * there is no interpreted class, so the instance runs its own code.
      */
     currentLayout: (String) -> Set<String>? = { null },
+    /** Whether to name edited effects compiled code started ([Result.startedCompiled]); only `compiledUntilEdited` makes them. */
+    detectStartedCompiled: Boolean = CompiledUntilEdited.enabled,
   ): Result {
     if (snapshot == null || changedLambdaClasses.isEmpty()) return EMPTY
     if (!enabled()) return Result(emptyList(), emptyList(), disabled = true)
@@ -154,6 +163,8 @@ internal object EffectRestarter {
     var effectImplsSeen = 0
     var forgotten = 0
     val captureChanged = ArrayList<HeldEffect>()
+    val startedCompiled = ArrayList<String>()
+    val changedTwinKeys = if (detectStartedCompiled) changedLambdaClasses.mapTo(HashSet()) { twinKey(it.replace('/', '.')) } else emptySet()
     val blockIdentities = LinkedHashSet<String>()
     val slotShapes = LinkedHashSet<String>()
     for (composition in snapshot.compositions) {
@@ -167,7 +178,15 @@ internal object EffectRestarter {
           if (seen.put(impl, true) != null) continue
           effectImplsSeen++
           if (blockIdentities.size < IDENTITY_SAMPLE_CAP) blockIdentities += describeBlocks(impl)
-          val block = editedBlockOf(impl, changedLambdaClasses, changedBinaryNames) ?: continue
+          val block = editedBlockOf(impl, changedLambdaClasses, changedBinaryNames)
+          if (block == null) {
+            if (detectStartedCompiled) {
+              compiledTwinBlockOf(impl, changedTwinKeys)?.let { twin ->
+                startedCompiled += "${impl.javaClass.simpleName}#${Integer.toHexString(System.identityHashCode(impl))}($twin)"
+              }
+            }
+            continue
+          }
           val label = "${impl.javaClass.simpleName}#${Integer.toHexString(System.identityHashCode(impl))}(${block.className})"
           if (onlyLive) {
             when (isRemembered(impl)) {
@@ -199,8 +218,32 @@ internal object EffectRestarter {
       slotShapes.toList(),
       forgotten = forgotten,
       captureChanged = captureChanged,
+      startedCompiled = startedCompiled,
     )
   }
+
+  /**
+   * The class name of [impl]'s block when it is the compiled twin's copy of an edited block: its name with the twin's
+   * `$hotswanCompiled` taken out matches an edited class with the `_INTERP` marker taken out
+   * (`Foo$bar$hotswanCompiled$1` and `Foo$_INTERP$bar$1`, or `Foo$bar$1`). Null otherwise.
+   */
+  private fun compiledTwinBlockOf(impl: Any, changedTwinKeys: Set<String>): String? {
+    for (f in impl.javaClass.declaredFields) {
+      if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+      val name = runCatching {
+        f.isAccessible = true
+        f.get(impl)?.javaClass?.name
+      }.getOrNull() ?: continue
+      if (COMPILED_TWIN_MARK in name && twinKey(name) in changedTwinKeys) return name
+    }
+    return null
+  }
+
+  /** [compiledTwinBlockOf]'s comparison key: a binary class name without the twin and sibling markers. */
+  internal fun twinKey(binaryName: String): String = binaryName.replace(COMPILED_TWIN_MARK, "").replace("\$_INTERP\$", "\$")
+
+  /** What the compiler plugin appends to a twin's name, so the classes compiled from its body carry it too. */
+  private const val COMPILED_TWIN_MARK = "\$hotswanCompiled"
 
   /** What Compose did with held effects once it recomposed. */
   internal class AfterRecompose(

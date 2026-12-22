@@ -57,6 +57,7 @@ public object Interpreter {
   public fun dispatch(internalName: String, nameAndDesc: String, args: Array<Any?>): Any? {
     val dispatcher = active ?: bootstrapDispatcher(internalName)
     DispatchStats.increment(internalName)
+    if (CompiledUntilEdited.enabled) CompiledUntilEdited.noteDispatch(internalName)
     return dispatcher.dispatch(internalName, nameAndDesc, args)
   }
 
@@ -94,6 +95,9 @@ public object Interpreter {
    * Also false for a class the published dispatcher cannot serve ([InterpreterDispatcher.serves]), whose dispatch
    * could only return a type default: a module's baseline that this process does not carry (#64).
    *
+   * Also false, under the `compiledUntilEdited` option ([CompiledUntilEdited], #91), for a class whose
+   * unit no reload has changed yet: its compiled body is the code the baseline holds, at compiled speed.
+   *
    * Also false on a device before Android publishes the Application, while its constructor and `attachBaseContext`
    * run ([applicationPublished]): nothing can start a dispatcher there yet, so no bootstrap is tried and nothing is
    * remembered (#75). That covers a coroutine started there too, such as a `launch { }` in the
@@ -130,6 +134,7 @@ public object Interpreter {
         return false
       }
     }
+    if (CompiledUntilEdited.enabled && !CompiledUntilEdited.isEdited(internalName)) return false
     return dispatcher.serves(internalName, onArt)
   }
 

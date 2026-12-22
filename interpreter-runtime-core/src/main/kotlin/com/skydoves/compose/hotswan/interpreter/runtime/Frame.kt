@@ -202,6 +202,9 @@ internal class Frame(
    */
   fun peekTopRef(): Any? = if (sp <= 0) null else refSlots[maxLocals + sp - 1]
 
+  /** The reference [slotsAbove] operand-stack slots below the top (0 is the top), or `null`. Does not pop. */
+  fun peekRefBelow(slotsAbove: Int): Any? = (sp - 1 - slotsAbove).let { if (it < 0) null else refSlots[maxLocals + it] }
+
   // ─── Stack manipulation (dup / pop family) ───────────────────────────────
 
   /** JVMS dup: duplicates the top single-slot value. */

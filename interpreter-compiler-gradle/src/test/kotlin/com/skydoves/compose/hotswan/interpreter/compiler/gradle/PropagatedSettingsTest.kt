@@ -293,7 +293,7 @@ class PropagatedSettingsTest {
       "src/main/kotlin/com/skydoves/compose/hotswan/interpreter/compiler/gradle/InterpreterCompilerGradlePlugin.kt"
 
     /** Options a module propagation reaches takes from the module that propagated. */
-    val FOLLOWS_APP = setOf("excludePatterns", "instrumentObjects", "iosEnabled")
+    val FOLLOWS_APP = setOf("excludePatterns", "instrumentObjects", "iosEnabled", "compiledUntilEdited")
 
     /** Boolean options for the module that sets them. */
     val PER_MODULE_FLAGS = setOf(

@@ -9776,9 +9776,7 @@ private fun readOpStreamResponseFrame(input: InputStream): Messages.OpStreamRelo
 /**
  * Minimal tolerant JSON reader, just enough for the op-stream manifest (objects, arrays, strings, ints,
  * bools, null). Returns `Map<String,Any?>` | `List<Any?>` | `String` | `Long` | `Boolean` | `null`.
- * Hand-rolled like the manifest writer ([OpStreamManifestWriter]): kotlinx-serialization is only an
- * `implementation` dependency of `:protocol`, so it is not on this module's classpath. Throws on
- * malformed input.
+ * Hand-rolled like the manifest writer ([OpStreamManifestWriter]). Throws on malformed input.
  */
 internal object MiniJson {
   fun parse(text: String): Any? {

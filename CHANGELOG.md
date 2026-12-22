@@ -14,6 +14,28 @@
   iOS framework is then built as it is without HotSwan. The IDE leaves such a module out of a save's
   iOS reload and says so once, and asking Gradle for its iOS reload task fails with a message naming
   the option.
+- **`compiledUntilEdited = true` runs your code compiled until you edit it, so code that runs every frame keeps its
+  speed.** Every instrumented method ran in HotSwan's interpreter from launch, so a `Canvas` or a
+  `drawWithCache { onDrawBehind { } }` block paid for interpretation on every frame: a screen of animated canvases
+  dropped from 60 to a few frames per second once HotSwan was applied, before any edit. With the option on, each class
+  runs its compiled body until a reload changes it, and code you have not edited stays compiled when an edited caller
+  calls it. On an API 34 emulator with 15 animated canvases, one canvas's draw block took about 30 µs, as without
+  HotSwan, against about 1,700 µs, and janky frames fell from 50 to 77 % to 4 to 9 %. The code you edit then runs
+  interpreted until the app is installed again, and what turns interpreted is the whole file or class you edit, with
+  every lambda in it, so a screen in the same file as its `Canvas` takes the canvas with it. What compiled code stored
+  in `remember` is built again the first time its file runs interpreted (an object's state starts over, and the log
+  names it). An edit that compiled code reaches without asking HotSwan (a changed constructor, changed default arguments
+  of a function that is not `@Composable`, a changed initializer in a file whose top-level or companion values other
+  code can read, a new class that extends another class, a class HotSwan has no interpreted copy of) turns every class
+  to the interpreter for the rest of the run and says so in the device log, and so does a reload run with
+  `-PhotswanGroupKeys`. A `LaunchedEffect` that compiled code started before its file's first reload keeps its installed
+  code until it starts again (the log names it), and so does a callback it handed to an object outside the screen (the
+  log does not name it). Off by default: set `hotSwanCompiler { compiledUntilEdited.set(true) }` in the module you apply
+  HotSwan to, or `-Photswan.compiledUntilEdited=true`. On Android,
+  `adb shell setprop debug.hotswan.compiledUntilEdited true|false` overrides the build for every HotSwan app on the
+  device until it is cleared or the device restarts. On Compose Desktop the option is on when any module on the
+  classpath asks for it, and `-Dhotswan.compiledUntilEdited` in the app's JVM arguments overrides it. Android and
+  Compose Desktop; iOS ignores it.
 - **`hotswan` passes your Gradle arguments to every build it starts.** A project that applies HotSwan only
   behind a Gradle property (`-Plts.hotswan=true`, so that `check`, CI and release builds never configure it)
   could not be reloaded from the CLI: it read the project and ran the reload without that property, and `hotswan
@@ -23,6 +45,17 @@
 
 ### Fixed
 
+- **`assembleRelease` builds again when AGP instruments your libraries' classes, a regression in 2.4.2.** The
+  HotSwan Gradle plugin declared ASM 9.11.1, and all the Gradle plugins of a build share one classpath, so Gradle
+  replaced AGP's own ASM (9.9 under AGP 9.5) with HotSwan's. ASM 9.11 gives up computing a method's stack map frames
+  past a new size limit, and AGP's instrumentation, which the Firebase Performance plugin asks to recompute the frames of
+  library classes, failed on AppsFlyer 7.0.4 with `Error occurred while instrumenting class
+  com.appsflyer.internal.AFb1ySDK` (`LimitExceededException: Too many operations`). 2.4.1 was not affected because its
+  older ASM lost to AGP's. The Gradle plugin now carries its ASM inside its own jar, moved to a HotSwan package, and
+  declares none, so the other plugins get the ASM they would get without HotSwan: `./gradlew buildEnvironment` shows
+  AGP's ASM version unchanged. HotSwan's own copy is still ASM 9.11.1, so it reads class files up to Java 28. Its
+  rewriting of your classes, which ran on ASM 9.11.1 in 2.4.2 too, now raises that limit to ASM's maximum, so a 49 KB
+  method with a jump longer than 32 KB, which stopped it in 2.4.2, is rewritten.
 - **A Service in its own process no longer takes hot reload away from your screen.** When code in a process other than
   the app's main one (a Service declared with `android:process=":worker"`, for example) ran a function HotSwan
   rewrote, HotSwan started a second reload server there, and it overwrote the `files/hotswan_v2_port` file that the

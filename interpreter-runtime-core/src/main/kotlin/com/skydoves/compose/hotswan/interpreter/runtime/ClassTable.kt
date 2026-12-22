@@ -416,6 +416,15 @@ public class ClassTable {
     val notReloadable: Boolean = false,
     /** With [notReloadable]: this process already reported these exact bytes, so the edit is not new. */
     val notReloadableSeen: Boolean = false,
+    /**
+     * Why code compiled into the app reaches what this swap changed without asking the interpreter, or null: a
+     * changed constructor (compiled callers build the object with the installed one), a changed static initializer
+     * whose values code outside the class reads ([staticsReadableOutside]), or a class shadow-registered with a proven
+     * change (it has no dispatch entry, so only interpreted code reaches it). With the option off every caller the
+     * build instrumented is interpreted, so this is computed only under `compiledUntilEdited` (#91),
+     * which then runs every class interpreted; off, it is always null.
+     */
+    val reachedByCompiledCode: String? = null,
   )
 
   /**
@@ -1387,6 +1396,27 @@ public class ClassTable {
       installed = !unreachableEdit,
       notReloadable = unreachableEdit,
       notReloadableSeen = unreachableEditSeen,
+      // Off, nothing reads it, and the probes below would cost a class lookup (a ClassNotFoundException for a new
+      // class) on every swap.
+      reachedByCompiledCode = when {
+        !CompiledUntilEdited.enabled -> null
+        unreachableEdit -> null
+        // Only shadowed when not proven unchanged: the push differs from what the app runs, or nothing says it does not.
+        shadowRegistered ->
+          "the interpreter baseline does not hold ${newNode.name}, so only interpreted code reaches what this push changed in it"
+        prior == null && artClassProbe?.invoke(newNode.name) != true && newClassReachesCompiledCode(newNode) ->
+          "${newNode.name} is new and extends ${newNode.superName}, so only the interpreter holds it, and compiled code " +
+            "handed one of its objects cannot use it"
+        prior == null || isLocalOrAnonymousClass(newNode) || COMPOSABLE_SINGLETONS_SEGMENT in newNode.name -> null
+        codeChanged.any { isConstructorBody(it) } && artClassProbe?.invoke(newNode.name) == true ->
+          "the constructor of ${newNode.name} changed, and compiled code builds it with the installed one"
+        codeChanged.any { it.substringBefore('(').endsWith(DEFAULT_ARGS_SUFFIX) } && artClassProbe?.invoke(newNode.name) == true ->
+          "the default arguments of a function in ${newNode.name} changed, and compiled callers compute them with the " +
+            "installed code"
+        clinitOverlayAuthoritative && staticsReadableOutside(newNode) ->
+          "the static initializer of ${newNode.name} changed, and compiled code outside it reads the installed values"
+        else -> null
+      },
     )
   }
 
@@ -1528,6 +1558,58 @@ public class ClassTable {
      * out of an inline function (`Foo$special$$inlined$map$1$2`) one.
      */
     internal fun isLocalOrAnonymousClass(node: ClassNode): Boolean = node.outerClass != null
+
+    /**
+     * Whether `name + desc` [member] holds a constructor body: `<init>`, or the static `hotswanInit` helper the build
+     * moves a constructor's body into for the interpreter (`StackInterpreter`'s `CTOR_STATIC_HELPER_NAME`), which is
+     * where a pushed class carries the edit when its own `<init>` is the sibling's trivial shell.
+     */
+    internal fun isConstructorBody(member: String): Boolean =
+      member.startsWith("<init>(") || member.startsWith("hotswanInit(") || member.startsWith("hotswanInit\$")
+
+    /**
+     * The synthetic method kotlinc adds for a function with default arguments (`foo$default`): it computes the defaults
+     * and calls the function, and it is not rewritten, so a compiled caller runs the installed defaults.
+     */
+    private const val DEFAULT_ARGS_SUFFIX: String = "\$default"
+
+    /**
+     * Whether objects of a class only a reload added can reach compiled code that cannot use them: the interpreter
+     * stands in for them with a proxy, which can implement interfaces but not extend a class, so a class with a
+     * superclass of its own (a new `object Settings : Screen()`) fails where compiled code expects that superclass. A file
+     * facade extends `Object`, and a lambda or coroutine class is handed on as the interface it implements.
+     */
+    internal fun newClassReachesCompiledCode(node: ClassNode): Boolean =
+      (node.access and Opcodes.ACC_INTERFACE) == 0 && node.superName != null && node.superName != "java/lang/Object" &&
+        node.superName !in COROUTINE_IMPL_SUPERS && !isKotlinLambdaClass(node)
+
+    /** `ComposableSingletons$FooKt`: its statics are read only by its own file's code. */
+    private const val COMPOSABLE_SINGLETONS_SEGMENT: String = "ComposableSingletons\$"
+
+    /**
+     * Whether code outside [node] can read the values its `<clinit>` writes: a static field that is not private, a
+     * companion object (its getters live in another class), a getter for a private static field, which Kotlin
+     * generates for every property that is not private (`getX`, `isX`, a value-class `getX-<hash>`, `getX` for a
+     * delegated `x$delegate`), or a synthetic `access$` accessor, which exists because another class of the file reads
+     * it. A file's `private val` that only its own code reads has neither, so it alone does not count.
+     */
+    internal fun staticsReadableOutside(node: ClassNode): Boolean {
+      val statics = node.fields.orEmpty().filter {
+        (it.access and Opcodes.ACC_STATIC) != 0 && it.name != "INSTANCE" && it.name != "\$stable"
+      }
+      if (statics.isEmpty()) return false
+      if (statics.any { (it.access and Opcodes.ACC_PRIVATE) == 0 && it.name != "Companion" }) return true
+      if (statics.any { it.name == "Companion" }) return true
+      val getters = statics.flatMapTo(HashSet()) { f ->
+        val property = f.name.removeSuffix("\$delegate")
+        val cap = property.replaceFirstChar { it.uppercaseChar() }
+        listOf("get$cap", "is$cap", property)
+      }
+      return node.methods.orEmpty().any { m ->
+        (m.access and Opcodes.ACC_PRIVATE) == 0 &&
+          (m.name.startsWith("access\$") || m.name in getters || getters.any { g -> m.name.startsWith("$g-") })
+      }
+    }
 
     /**
      * `adb shell setprop debug.hotswan.localClassVerdict false` (31 characters, the property-name limit before API 26),
@@ -3768,6 +3850,52 @@ public class ClassTable {
         ordinal++
       }
       return out
+    }
+
+    /**
+     * The `remember {}` ordinals of [m] (aligned with [cacheInitializerSignatures]) whose slot holds a lambda itself:
+     * the value the window stores is the result of a `LambdaMetafactory` indy, capture-free or not, as Compose's own
+     * lambda memoization writes it. A unit's first interpreted pass re-creates exactly these under `compiledUntilEdited`
+     * (`StackInterpreter.firstInterpretedPass`, #91): the instance compiled code stored runs its installed
+     * body forever, and an interpreted one looks its body up by name. A slot holding an object built with a lambda
+     * (`remember { DraggableState { } }`) keeps its object, and its state with it.
+     */
+    internal fun memoizedLambdaOrdinals(m: MethodNode): Set<Int> {
+      val out = LinkedHashSet<Int>()
+      val insns = m.instructions.toArray()
+      var ordinal = 0
+      var windowStart = -1
+      for ((i, insn) in insns.withIndex()) {
+        if (insn !is MethodInsnNode || !(insn.owner == COMPOSER_INTERNAL_NAME || insn.owner.endsWith("/Composer"))) continue
+        when (insn.name) {
+          REMEMBERED_VALUE -> windowStart = i
+          UPDATE_REMEMBERED -> {
+            if (windowStart < 0) return out
+            if (storesLambda(insns, windowStart, i)) out += ordinal
+            ordinal++
+            windowStart = -1
+          }
+        }
+      }
+      return out
+    }
+
+    /** Whether the value stored at [update] comes straight from a lambda indy, reading back past loads and stores. */
+    private fun storesLambda(insns: Array<org.objectweb.asm.tree.AbstractInsnNode>, windowStart: Int, update: Int): Boolean {
+      var k = update - 1
+      while (k > windowStart) {
+        when (val n = insns[k]) {
+          is VarInsnNode, is LabelNode, is LineNumberNode, is org.objectweb.asm.tree.FrameNode -> Unit
+          is InsnNode -> if (n.opcode != Opcodes.DUP && n.opcode != Opcodes.NOP) return false
+          is TypeInsnNode -> if (n.opcode != Opcodes.CHECKCAST) return false
+          is org.objectweb.asm.tree.InvokeDynamicInsnNode ->
+            return n.bsm?.owner == "java/lang/invoke/LambdaMetafactory" &&
+              (n.bsm.name == "metafactory" || n.bsm.name == "altMetafactory")
+          else -> return false
+        }
+        k--
+      }
+      return false
     }
 
     /**

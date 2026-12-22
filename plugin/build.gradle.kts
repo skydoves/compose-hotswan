@@ -425,11 +425,11 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile> {
 // resolves, and `verifyThirdPartyNotices` below checks that; `buildPlugin` depends on it, so the zip
 // cannot ship stale attribution.
 //
-// Three classpaths: `:plugin:runtimeClasspath` yields the jars in `lib/`, but `hotswan-mcp-server.jar` is a
+// Four classpaths: `:plugin:runtimeClasspath` yields the jars in `lib/`, but `hotswan-mcp-server.jar` is a
 // shadow jar copied in by `copyMcpServerJar` and is not a dependency of this module, so its runtime
 // classpath (ktor, coroutines, slf4j, the MCP SDK) is resolved separately. The `hotswan-cli` `-all` jar on
-// Maven Central is the other binary redistribution; it carries this same file, so its classpath is checked
-// here too.
+// Maven Central is another binary redistribution; it carries this same file, so its classpath is checked
+// here too. So is the Gradle plugin jar, which bundles ASM relocated (#103).
 val mcpServerRuntimeForNotices: Configuration? = if (mcpServerProject != null) {
   configurations.create("mcpServerRuntimeForNotices") {
     isCanBeConsumed = false
@@ -446,12 +446,22 @@ val cliRuntimeForNotices: Configuration? = if (findProject(":cli") != null) {
 } else {
   null
 }
+// The third-party modules `:interpreter-compiler-gradle` bundles: the catalog bundle its `shaded` configuration reads.
+val gradlePluginBundleForNotices: Configuration? = if (findProject(":interpreter-compiler-gradle") != null) {
+  configurations.create("gradlePluginBundleForNotices") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+  }.also { bundle -> libs.bundles.hotswan.gradle.shaded.get().forEach { dependencies.add(bundle.name, it) } }
+} else {
+  null
+}
 
 val thirdPartyNoticesFile = rootProject.file("THIRD-PARTY-NOTICES.txt")
 
 val verifyThirdPartyNotices by tasks.registering {
   group = "verification"
-  description = "Fails if THIRD-PARTY-NOTICES.txt does not describe exactly what the plugin and the CLI jar bundle."
+  description = "Fails if THIRD-PARTY-NOTICES.txt does not describe exactly what the plugin, the CLI jar and the Gradle plugin jar bundle."
 
   val noticesFile = thirdPartyNoticesFile
   // Resolve at execution time; capture only Strings so nothing project-shaped leaks into the task.
@@ -472,6 +482,7 @@ val verifyThirdPartyNotices by tasks.registering {
     collect(configurations.getByName("runtimeClasspath"))
     mcpServerRuntimeForNotices?.let(::collect)
     cliRuntimeForNotices?.let(::collect)
+    gradlePluginBundleForNotices?.let(::collect)
     ids.toList()
   }
 
@@ -507,7 +518,7 @@ val verifyThirdPartyNotices by tasks.registering {
     }
     if (problems.isNotEmpty()) {
       throw GradleException(
-        "THIRD-PARTY-NOTICES.txt no longer matches what the plugin and the CLI jar bundle.\n\n" +
+        "THIRD-PARTY-NOTICES.txt no longer matches what the plugin, the CLI jar and the Gradle plugin jar bundle.\n\n" +
           problems.joinToString("\n\n") + "\n\n" +
           "Update ${noticesFile.name} (repo root). Determine each licence from the module's own " +
           "POM or its embedded LICENSE — do not guess.",

@@ -111,6 +111,16 @@ public abstract class PackageInterpAssetsTask : DefaultTask() {
   @get:OutputDirectory
   public abstract val outputDir: DirectoryProperty
 
+  /**
+   * The `compiledUntilEdited` option (#91) the runtime reads from [RUNTIME_OPTIONS_PATH] at launch.
+   * Written only when on: off or unset (an Android library, whose app packages the choice) writes nothing, which the
+   * runtime reads as off, so a build that leaves the option alone packages what it did before the option existed. Still
+   * an input, so turning it off re-runs this task, which clears its output first.
+   */
+  @get:Input
+  @get:Optional
+  public abstract val compiledUntilEdited: Property<Boolean>
+
   @TaskAction
   internal fun pack() {
     val out = outputDir.get().asFile
@@ -166,6 +176,7 @@ public abstract class PackageInterpAssetsTask : DefaultTask() {
     // plain JVM unit tests over instrumented debug classes find the interpreter initialized.
     // From the class files, not the file names: a shortened name cannot be reversed.
     out.resolve(INDEX_RESOURCE_PATH).writeText(internalNames.joinToString("\n"))
+    if (compiledUntilEdited.orNull == true) out.resolve(RUNTIME_OPTIONS_PATH).writeText(runtimeOptionsText(true))
     val digested = writeInstalledDigests(out)
     // No `project.*` access, for configuration-cache compatibility.
     val fromLibraries = if (copied > ownCount) " (${copied - ownCount} from other modules' baselines)" else ""
@@ -188,21 +199,11 @@ public abstract class PackageInterpAssetsTask : DefaultTask() {
   private fun writeInstalledDigests(out: java.io.File): Int {
     val root = userClassesDir.orNull?.asFile?.takeIf { it.isDirectory } ?: return 0
     val name = digestIndexName.orNull?.takeIf { it.isNotBlank() } ?: return 0
-    val lines = ArrayList<String>()
-    val codeLines = ArrayList<String>()
-    root.walkTopDown().filter { it.isFile && it.name.endsWith(".class") }.forEach { classFile ->
-      val internalName = classFile.relativeTo(root).invariantSeparatorsPath.removeSuffix(".class")
-      val bytes = classFile.readBytes()
-      lines += internalName + " " + EmittedClassFingerprint.hash(bytes)
-      ClassCodeDigest.of(bytes)?.let { codeLines += "$internalName $it" }
-    }
-    if (lines.isEmpty()) return 0
-    out.resolve("$INSTALLED_DIGESTS_DIR/$name$INSTALLED_DIGESTS_SUFFIX").apply { parentFile.mkdirs() }
-      .writeText(lines.sorted().joinToString("\n"))
-    if (codeLines.isNotEmpty()) {
-      out.resolve("$INSTALLED_DIGESTS_DIR/$name$INSTALLED_CODE_DIGESTS_SUFFIX").writeText(codeLines.sorted().joinToString("\n"))
-    }
-    return lines.size
+    return writeInstalledDigests(
+      root,
+      out.resolve("$INSTALLED_DIGESTS_DIR/$name$INSTALLED_DIGESTS_SUFFIX"),
+      out.resolve("$INSTALLED_DIGESTS_DIR/$name$INSTALLED_CODE_DIGESTS_SUFFIX"),
+    )
   }
 
   internal companion object {
@@ -215,6 +216,17 @@ public abstract class PackageInterpAssetsTask : DefaultTask() {
     /** Baseline entry extension, [BaselineFileName.SUFFIX]. */
     const val BYTES_SUFFIX: String = BaselineFileName.SUFFIX
 
+    /** The runtime options file; must match `CompiledUntilEdited.OPTIONS_PATH` in `:interpreter-runtime-core`. */
+    const val RUNTIME_OPTIONS_PATH: String = "hotswan-v2/runtime-options.properties"
+
+    /** Must match `CompiledUntilEdited.OPTION_KEY` in `:interpreter-runtime-core`. */
+    const val COMPILED_UNTIL_EDITED_KEY: String = "compiledUntilEdited"
+
+    /** [RUNTIME_OPTIONS_PATH]'s contents, which `CompiledUntilEdited.packagedValue` reads. */
+    fun runtimeOptionsText(compiledUntilEdited: Boolean): String =
+      "# Written by HotSwan's Gradle plugin; read once when the app starts.\n" +
+        "$COMPILED_UNTIL_EDITED_KEY=$compiledUntilEdited\n"
+
     /** Digest index directory; must match `InstalledDigestIndex.DIGESTS_DIR` in `:interpreter-runtime`. */
     const val INSTALLED_DIGESTS_DIR: String = "hotswan-v2/installed-digests"
 
@@ -223,6 +235,25 @@ public abstract class PackageInterpAssetsTask : DefaultTask() {
 
     /** Code digest index extension; must match `InstalledDigestIndex.CODE_SUFFIX` in `:interpreter-runtime`. */
     const val INSTALLED_CODE_DIGESTS_SUFFIX: String = ".code"
+
+    /**
+     * Writes `internalName sha256` for every class under [root] to [digests], sorted, and `internalName codeDigest` to
+     * [codeDigests], and returns how many classes; writes nothing for none. Shared with [PackageInterpAssetsTaskJvm].
+     */
+    fun writeInstalledDigests(root: java.io.File, digests: java.io.File, codeDigests: java.io.File): Int {
+      val lines = ArrayList<String>()
+      val codeLines = ArrayList<String>()
+      root.walkTopDown().filter { it.isFile && it.name.endsWith(".class") }.forEach { classFile ->
+        val internalName = classFile.relativeTo(root).invariantSeparatorsPath.removeSuffix(".class")
+        val bytes = classFile.readBytes()
+        lines += internalName + " " + EmittedClassFingerprint.hash(bytes)
+        ClassCodeDigest.of(bytes)?.let { codeLines += "$internalName $it" }
+      }
+      if (lines.isEmpty()) return 0
+      digests.apply { parentFile.mkdirs() }.writeText(lines.sorted().joinToString("\n"))
+      if (codeLines.isNotEmpty()) codeDigests.apply { parentFile.mkdirs() }.writeText(codeLines.sorted().joinToString("\n"))
+      return lines.size
+    }
 
     /**
      * One module's index name: its Gradle path plus the compilation, reduced to characters that are

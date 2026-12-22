@@ -206,6 +206,7 @@ public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/I
 	public fun <init> (Lorg/gradle/api/model/ObjectFactory;)V
 	public final fun exclude (Ljava/lang/String;)V
 	public final fun exclude ([Ljava/lang/String;)V
+	public abstract fun getCompiledUntilEdited ()Lorg/gradle/api/provider/Property;
 	public abstract fun getDebugOnly ()Lorg/gradle/api/provider/Property;
 	public abstract fun getDesktopEnabled ()Lorg/gradle/api/provider/Property;
 	public abstract fun getDispatchRewriteEnabled ()Lorg/gradle/api/provider/Property;
@@ -447,11 +448,14 @@ public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/M
 public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/PackageInterpAssetsTask : org/gradle/api/DefaultTask {
 	public static final field ASSET_CLASSES_DIR Ljava/lang/String;
 	public static final field BYTES_SUFFIX Ljava/lang/String;
+	public static final field COMPILED_UNTIL_EDITED_KEY Ljava/lang/String;
 	public static final field INDEX_RESOURCE_PATH Ljava/lang/String;
 	public static final field INSTALLED_CODE_DIGESTS_SUFFIX Ljava/lang/String;
 	public static final field INSTALLED_DIGESTS_DIR Ljava/lang/String;
 	public static final field INSTALLED_DIGESTS_SUFFIX Ljava/lang/String;
+	public static final field RUNTIME_OPTIONS_PATH Ljava/lang/String;
 	public fun <init> ()V
+	public abstract fun getCompiledUntilEdited ()Lorg/gradle/api/provider/Property;
 	public abstract fun getDigestIndexName ()Lorg/gradle/api/provider/Property;
 	public abstract fun getInterpClassDir ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getInterpCoroutineDir ()Lorg/gradle/api/file/DirectoryProperty;
@@ -463,10 +467,15 @@ public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/P
 public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/PackageInterpAssetsTaskJvm : org/gradle/api/DefaultTask {
 	public static final field CLASSES_DIR Ljava/lang/String;
 	public static final field INDEX_RESOURCE_PATH Ljava/lang/String;
+	public static final field INSTALLED_CODE_DIGESTS_RESOURCE Ljava/lang/String;
+	public static final field INSTALLED_DIGESTS_RESOURCE Ljava/lang/String;
+	public static final field RUNTIME_OPTIONS_PATH Ljava/lang/String;
 	public fun <init> ()V
+	public abstract fun getCompiledUntilEdited ()Lorg/gradle/api/provider/Property;
 	public abstract fun getInterpClassDir ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getInterpCoroutineDir ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getOutputDir ()Lorg/gradle/api/file/DirectoryProperty;
+	public abstract fun getUserClassesDir ()Lorg/gradle/api/file/DirectoryProperty;
 }
 
 public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/RestoreNestedInterpClassesTask : org/gradle/api/DefaultTask {

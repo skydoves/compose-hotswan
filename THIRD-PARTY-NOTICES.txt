@@ -5,23 +5,29 @@ Compose HotSwan is licensed under the Apache License, Version 2.0; see LICENSE
 and NOTICE.
 
 Separately from that, the Compose HotSwan IDE plugin distribution redistributes
-the 43 third-party components listed below, in binary form, inside its
+43 of the third-party components listed below, in binary form, inside its
 `lib/` directory (some directly as jars, some inside the bundled MCP server
 jar). The `hotswan` command line jar (`hotswan-cli-<version>-all.jar`)
 redistributes five of them: kotlin-stdlib, org.jetbrains:annotations 13.0,
-kotlinx-serialization-core-jvm, kotlinx-serialization-json-jvm and asm. Those
+kotlinx-serialization-core-jvm, kotlinx-serialization-json-jvm and asm. The
+Gradle plugin jar (`interpreter-compiler-gradle-<version>.jar`) redistributes
+three: asm, asm-tree and asm-commons, relocated to the package
+`com.skydoves.compose.hotswan.shaded.asm` so that the plugin never changes the
+ASM version the other plugins of a build use. Those
 components are not part of Compose HotSwan and are not covered by its licence:
 each remains the property of its own copyright holders and is redistributed
 under its own licence. This file reproduces the copyright notices and licence
 texts those licences require to accompany a binary redistribution.
 
-SCOPE. The IDE plugin distribution and the `hotswan-cli` `-all` jar are the only
-Compose HotSwan artifacts that redistribute third-party binaries, so they are
-the only ones enumerated below. The other libraries published to Maven Central
-under `com.github.skydoves.compose.hotswan` embed no third-party code:
+SCOPE. The IDE plugin distribution, the `hotswan-cli` `-all` jar and the
+`interpreter-compiler-gradle` jar are the only Compose HotSwan artifacts that
+redistribute third-party binaries, so they are the only ones enumerated below.
+The other libraries published to Maven Central under
+`com.github.skydoves.compose.hotswan` embed no third-party code:
 
   * the JVM / Android artifacts: `protocol`, `preview`, `interpreter-runtime`,
-    `interpreter-runtime-core`, and the compiler and Gradle plugin artifacts; and
+    `interpreter-runtime-core`, the compiler plugin artifacts and the settings
+    plugin; and
   * the iOS / Kotlin-Native artifacts: `interpreter-runtime-ios`,
     `interpreter-runtime-native` and `interpreter-runtime-compose`, together with
     their per-target `-iosarm64`, `-iossimulatorarm64` and `-macosarm64`
@@ -41,11 +47,12 @@ such an entry would fail `:plugin:buildPlugin`, and it would be a false
 statement about what is redistributed.
 
 This file is machine-checked. `:plugin:verifyThirdPartyNotices` resolves the
-runtime classpaths of `:plugin`, `:mcp-server` and `:cli`, compares the result
+runtime classpaths of `:plugin`, `:mcp-server` and `:cli`, and the modules
+`:interpreter-compiler-gradle` bundles, compares the result
 with the `- group:artifact:version` lines below, and fails the build on any
 difference, so a dependency cannot be added, removed or upgraded without
-updating this file. `:plugin:buildPlugin` and `:cli:shadowJar` depend on that
-check. The licence of each component
+updating this file. `:plugin:buildPlugin`, `:cli:shadowJar` and the publish
+tasks of `:interpreter-compiler-gradle` depend on that check. The licence of each component
 was read from its published POM or from the licence file embedded in its own
 jar; where a POM inherits its licence from a parent, the parent POM was read.
 
@@ -91,6 +98,8 @@ Apache License, Version 2.0 — full text in section 2.A
 
 BSD 3-Clause License — full texts in sections 2.B and 2.C
   - org.ow2.asm:asm:9.11.1
+  - org.ow2.asm:asm-commons:9.11.1
+  - org.ow2.asm:asm-tree:9.11.1
   - com.android.tools.smali:smali-dexlib2:3.0.3
 
 MIT License — full texts in sections 2.D, 2.E and 2.F
@@ -318,6 +327,8 @@ MIT License — full texts in sections 2.D, 2.E and 2.F
 
 2.B  ASM — org.ow2.asm:asm
      BSD 3-Clause. Reproduced verbatim from the ASM project's LICENSE.txt.
+     Applies to org.ow2.asm:asm-tree and org.ow2.asm:asm-commons as well, which
+     the ASM project publishes under the same licence.
 
  ASM: a very small and fast Java bytecode manipulation framework
  Copyright (c) 2000-2011 INRIA, France Telecom

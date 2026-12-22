@@ -15,7 +15,9 @@ project; give it a long timeout (run `hotswan doctor` first). Later commands tak
 the compile.
 
 If `hotswan` is not installed, or `hotswan doctor` reports that no module applies the HotSwan plugin,
-follow the `hotswan-setup` skill first.
+follow the `hotswan-setup` skill first. If the project applies HotSwan only behind a Gradle property (a
+convention plugin that checks `-Psome.flag=true`), pass it to every command with `--gradle-arg
+-Psome.flag=true`, or ask the user to list it under `"gradleArgs"` in `.hotswan/cli/config.json`.
 
 ## The loop
 

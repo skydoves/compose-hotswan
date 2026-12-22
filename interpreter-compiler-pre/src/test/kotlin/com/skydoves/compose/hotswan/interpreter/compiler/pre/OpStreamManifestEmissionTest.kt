@@ -656,7 +656,7 @@ class OpStreamManifestEmissionTest {
     assertTrue(
       "the failure must be reported, not swallowed: $messages",
       messages.any {
-        it.startsWith("STRONG_WARNING") && it.contains("op-stream manifest could not be produced")
+        it.startsWith("FIXED_WARNING") && it.contains("op-stream manifest could not be produced")
       },
     )
   }

@@ -87,9 +87,21 @@ internal class ScreenCheck(
     }
     if (pieces.isNotEmpty()) add(pieces.joinToString(out.dim("  ·  ")))
     val shown = listOfNotNull(images["compare"], images["zoom"]).joinToString("  ") { it.name }
-    images["compare"]?.let { add(out.cyan("→ ${it.parentFile.path.substringAfter(".hotswan/").let { p -> ".hotswan/$p" }}/") + out.cyan(shown)) }
+    images["compare"]?.let { add(out.cyan("→ ${runDirForDisplay(it.parentFile.path)}/") + out.cyan(shown)) }
     problems.forEach { add(out.dim("($it)")) }
   }
+}
+
+/**
+ * A run directory as `.hotswan/runs/<id>`, whichever separator the platform uses (#97): on Windows the
+ * path arrives with backslashes, so looking for `.hotswan/` found nothing and printed `.hotswan/C:\...`. A path with
+ * no `.hotswan` segment is shown as it is.
+ */
+internal fun runDirForDisplay(path: String): String {
+  val norm = path.replace('\\', '/')
+  if (norm.startsWith(".hotswan/")) return norm
+  val i = norm.lastIndexOf("/.hotswan/")
+  return if (i >= 0) norm.substring(i + 1) else path
 }
 
 internal class ScreenVerifier(private val out: Out) {

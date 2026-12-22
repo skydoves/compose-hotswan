@@ -128,3 +128,17 @@ fun startSequence(): List<Int> {
     yield(seed + 1) // `seed` alive across both `yield` suspension points
   }.toList()
 }
+
+// ── L1, L2: classes outside a rewritten function, which the opt-in local-class shim gives a dispatch entry ──
+// A top-level property's initializer runs in `<clinit>`, which no IR pass rewrites (#95). L1 is an
+// anonymous object there; L2 is the class the bytecode inliner copies out of an inline function into it, the shape of
+// `Flow.map { }` in a constructor.
+val byLength: Comparator<String> = object : Comparator<String> {
+  override fun compare(a: String, b: String): Int = a.length - b.length
+}
+
+private inline fun labelled(crossinline label: () -> String): Any = object {
+  override fun toString(): String = label()
+}
+
+val inlinedLabel: Any = labelled { "L" + byLength.compare("a", "bb") }

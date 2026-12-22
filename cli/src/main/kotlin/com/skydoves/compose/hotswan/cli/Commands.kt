@@ -299,7 +299,7 @@ internal class RunCommand(private val s: Session) {
       var current = "starting Gradle"
       val ticker = Ticker(out) { "$current  ${formatMs(System.currentTimeMillis() - t)}" }
       val gradle = try {
-        Gradle.run(root, listOf(installTask), File(runDir, "gradle.log"), s.gradleEnv(mapOf("ANDROID_SERIAL" to device.serial)), args.durationMs("timeout") ?: 30 * 60_000L) { line ->
+        Gradle.run(root, s.userGradleArgs() + installTask, File(runDir, "gradle.log"), s.gradleEnv(mapOf("ANDROID_SERIAL" to device.serial)), args.durationMs("timeout") ?: 30 * 60_000L) { line ->
           if (line.startsWith("> Task ")) current = GradleOutput.progressLabel(line.removePrefix("> Task ").substringBefore(' '))
         }
       } finally {

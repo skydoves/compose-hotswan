@@ -110,11 +110,13 @@ public object Interpreter {
   /** [dispatchReady] with the runtime fixed by the caller, so a test on a desktop JVM can take the ART branch. */
   internal fun dispatchReadyOn(internalName: String, onArt: Boolean): Boolean {
     val dispatcher = active ?: run {
-      if (compiledBodiesOnly) return false
+      if (compiledBodiesOnly || declinedProcessReason != null) return false
       if (onArt && !applicationPublished()) return false
       try {
         bootstrapDispatcher(internalName)
       } catch (e: IllegalStateException) {
+        // The shell declined this process during that bootstrap ([declineThisProcess]): compiled, not a broken setup.
+        if (declinedProcessReason != null) return false
         if (onArt || desktopBaselineVisible()) throw e
         compiledBodiesOnly = true
         // Info without the exception: this is the expected state of every local unit test and of Compose Preview,
@@ -141,6 +143,29 @@ public object Interpreter {
 
   /** Set once [dispatchReady]'s bootstrap failed off a device. */
   @Volatile private var compiledBodiesOnly: Boolean = false
+
+  /** Why the platform shell will not serve this process ([declineThisProcess]), or null. */
+  @Volatile private var declinedProcessReason: String? = null
+
+  /**
+   * Called by a platform shell that will not serve this process, such as an Android app's non-UI process
+   * (#101). From then on [dispatchReady] answers false without a bootstrap, so instrumented code here
+   * runs its compiled bodies, and a dispatch with no compiled body throws an error naming [reason].
+   */
+  @InternalHotSwanApi
+  @JvmStatic
+  public fun declineThisProcess(reason: String) {
+    declinedProcessReason = reason
+  }
+
+  /** True inside an app process on Android's runtime; false on a desktop JVM, Robolectric and layoutlib. */
+  @InternalHotSwanApi
+  public val runsOnArt: Boolean get() = ArtBridgePlatform.runsOnArt
+
+  /** Clears [declineThisProcess] for tests. */
+  internal fun resetDeclinedProcessForTest() {
+    declinedProcessReason = null
+  }
 
   /**
    * Whether a platform shell may start serving the baseline its app packaged, in this process. Always on a device. Off
@@ -220,7 +245,16 @@ public object Interpreter {
       // worker), and a bridge bound to it resolves no class and answers every `instanceof` wrongly.
       runCatching { tryDesktopSelfBootstrap(callerClassLoaderOrNull()) }
     }
-    return active ?: throw IllegalStateException(
+    active?.let { return it }
+    declinedProcessReason?.let { reason ->
+      throw IllegalStateException(
+        "Interpreter.dispatch called for user class '$internalName' in a process HotSwan does not serve: $reason " +
+          "Code here runs as compiled, but this call was built without its compiled body " +
+          "(-Photswan.keepCompiledBodies=false or -Photswan.keepCoroutineCompiledBodies=false, or an older HotSwan " +
+          "Gradle plugin): rebuild without those switches.",
+      )
+    }
+    throw IllegalStateException(
       "Interpreter.dispatch called before the runtime was initialized for user class '$internalName' " +
         "(no dispatcher published; neither the Android live-process self-bootstrap nor the host-JVM " +
         "classpath-baseline self-bootstrap resolved one). On Compose Desktop, call " +

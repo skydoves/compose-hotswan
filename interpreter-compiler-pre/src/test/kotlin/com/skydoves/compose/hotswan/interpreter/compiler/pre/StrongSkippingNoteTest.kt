@@ -69,7 +69,7 @@ class StrongSkippingNoteTest {
   @Test
   fun `off warns when the group keys asked for are off`() {
     val (severity, text) = note(on = false, groupKeys = true)!!
-    assertEquals(CompilerMessageSeverity.WARNING, severity)
+    assertEquals(CompilerMessageSeverity.FIXED_WARNING, severity)
     assertTrue(text, "under arms, loops and contents (the group keys asked for are off)" in text)
   }
 

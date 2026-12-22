@@ -171,6 +171,15 @@ public class ClassTable {
    */
   private val declinedBodyClasses: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+  /** The digest at which each class was last reported not hot reloadable ([ComposableKeyDelta.notReloadable]). */
+  private val notReloadableDigests = ConcurrentHashMap<String, String>()
+
+  /**
+   * Anonymous and local classes with no dispatch entry that a push shadow-registered while reporting them not hot
+   * reloadable. Their next push finds them registered, so this is how it knows they still have no entry.
+   */
+  private val shadowedUnreachableClasses: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
   /**
    * Memoised SHA-256 of each APK baseline class. Strong, unlike [baselineMethodCache]: values are
    * small and bounded by the APK, and re-hashing the baseline on every first push would be costly.
@@ -211,7 +220,8 @@ public class ClassTable {
 
   /**
    * Whether [classBytes] differ from the install-time DEX class only in debug information (shifted
-   * line numbers). Asked only for a class no reload has installed, so the app still runs that code
+   * line numbers, and the source positions Compose writes; see [ClassCodeDigest]). Asked only for a
+   * class no reload has installed, so the app still runs that code
    * and the push can be held rather than refused. `false` when unknown.
    */
   private fun runsInstalledCode(internalName: String, classBytes: ByteArray): Boolean {
@@ -219,6 +229,35 @@ public class ClassTable {
     if (internalName in declinedBodyClasses) return false
     val installed = runCatching { installedCodeDigestProbe?.invoke(internalName) }.getOrNull() ?: return false
     return ClassCodeDigest.of(classBytes) == installed
+  }
+
+  /**
+   * What [pushed] changed of the install-time class's layout: its supertypes, instance fields, constructors or
+   * overridable methods. `null` when nothing did, or when the APK's copy is unknown.
+   */
+  private fun installedLayoutChange(pushed: ClassNode): String? {
+    val bytes = runCatching { baselineBytesProbe?.invoke(pushed.name) }.getOrNull() ?: return null
+    val installed = runCatching { parseClassNode(bytes) }.getOrNull() ?: return null
+    fun fields(n: ClassNode) = n.fields.orEmpty().filter { (it.access and ACC_STATIC) == 0 }.mapTo(HashSet()) { it.name + ":" + it.desc }
+    fun ctors(n: ClassNode) = n.methods.orEmpty().filter { it.name == "<init>" }.mapTo(HashSet()) { it.desc }
+    fun overridable(n: ClassNode) = n.methods.orEmpty()
+      .filter { it.name != "<init>" && it.name != "<clinit>" && (it.access and (ACC_STATIC or ACC_PRIVATE)) == 0 }
+      .mapTo(HashSet()) { it.name + it.desc }
+    return when {
+      installed.superName != pushed.superName || installed.interfaces.orEmpty().toSet() != pushed.interfaces.orEmpty().toSet() ->
+        "its supertypes changed"
+      fields(installed) != fields(pushed) -> "its fields changed"
+      ctors(installed) != ctors(pushed) -> "its constructors changed"
+      overridable(installed) != overridable(pushed) -> "its methods were added or removed"
+      else -> null
+    }
+  }
+
+  /** Whether [classBytes] execute something else than the install-time DEX class. `false` when unknown. */
+  private fun installedCodeDiffers(internalName: String, classBytes: ByteArray): Boolean {
+    val installed = runCatching { installedCodeDigestProbe?.invoke(internalName) }.getOrNull() ?: return false
+    val pushed = ClassCodeDigest.of(classBytes) ?: return false
+    return pushed != installed
   }
 
   /**
@@ -368,6 +407,15 @@ public class ClassTable {
      * reload.
      */
     val heldAlready: Boolean = false,
+    /**
+     * With [installed] false: the push changed the code of a DEX-resident anonymous or local class this build gave no
+     * dispatch entry, so the code compiled into the app keeps running the installed body ([isLocalOrAnonymousClass],
+     * #95). Such a class may still be shadow-registered for interpreted callers, as before. Not a refusal
+     * either: the pusher reports it as not hot reloadable and re-sends it until a rebuild and reinstall applies it.
+     */
+    val notReloadable: Boolean = false,
+    /** With [notReloadable]: this process already reported these exact bytes, so the edit is not new. */
+    val notReloadableSeen: Boolean = false,
   )
 
   /**
@@ -895,6 +943,9 @@ public class ClassTable {
     // A baseline class nothing has used yet is not registered and would wrongly take the
     // brand-new-class path; see [registeredOrBaseline].
     val prior = registeredOrBaseline(newNode.name, "swap-diff")
+    // An edit to an anonymous or local class with no dispatch entry; see the shadow branch below.
+    var unreachableEdit = false
+    var unreachableEditSeen = false
     // A pushed class we never registered that ART can already load came from the install-time DEX.
     // Registering it would mint a second identity that ART `instanceof` checks reject, so it is
     // left to ART and an empty delta is returned. Exception: classes that can be shadow-registered
@@ -912,6 +963,19 @@ public class ClassTable {
       val debugOnly = !identical && heldDigest == null && runsInstalledCode(newNode.name, classBytes)
       val provenUnchanged = identical || debugOnly
       val provenChanged = pushedDigest != null && heldDigest != null && pushedDigest != heldDigest
+      if (provenUnchanged) notReloadableDigests.remove(newNode.name)
+      // The build gives a dispatch entry only to the classes it ships in the baseline, so an anonymous or local class
+      // here has none: every call compiled code makes into it (from what creates it, or from a library such as
+      // kotlinx.coroutines) runs the installed body. A shadow reaches only calls made by interpreted code, so the edit
+      // is reported as not hot reloadable instead of applied (#95). The shadow itself stays as before: an
+      // interpreted creator (a reloaded coroutine body) constructs the class with the pushed constructor, which the
+      // installed class may lack.
+      if (!provenUnchanged && localClassVerdictEnabled && isLocalOrAnonymousClass(newNode) &&
+        installedCodeDiffers(newNode.name, classBytes)
+      ) {
+        unreachableEdit = true
+        unreachableEditSeen = pushedDigest != null && notReloadableDigests.put(newNode.name, pushedDigest) == pushedDigest
+      }
       val shadowKind = when {
         // Identical to what already runs: nothing to carry across, so leave it to ART.
         provenUnchanged -> null
@@ -920,12 +984,27 @@ public class ClassTable {
         isInstanceShadowEligibleClass(newNode) -> ShadowKind.INSTANCE
         else -> null
       }
+      if (shadowKind == null && unreachableEdit) {
+        HotLog.w(
+          TAG,
+          "swap skip register ${newNode.name} — NOT HOT RELOADABLE: an anonymous or local class with no dispatch " +
+            "entry, so the code compiled into the app keeps running its installed body; not recorded as held, a " +
+            "rebuild and reinstall applies it" + (if (unreachableEditSeen) " (reported before at these bytes)" else ""),
+        )
+        return ComposableKeyDelta(
+          structuralKeys = emptyList(),
+          bodyChangedKeys = emptyList(),
+          installed = false,
+          notReloadable = true,
+          notReloadableSeen = unreachableEditSeen,
+        )
+      }
       if (shadowKind == null) {
         HotLog.i(
           TAG,
           if (debugOnly) {
             "swap skip register ${newNode.name} — differs from the installed class in debug information only " +
-              "(line numbers); its code is what this app already runs"
+              "(line numbers, Compose source positions); its code is what this app already runs"
           } else if (provenUnchanged) {
             "swap skip register ${newNode.name} — byte-identical to what this app already holds " +
               "(digest $sameAs); a ride-along is not an edit"
@@ -975,6 +1054,56 @@ public class ClassTable {
           (if (shadowKind == ShadowKind.OBJECT) "self-INSTANCE pinned to ART; " else "") +
           "<init> intercept enabled",
       )
+      if (unreachableEdit) shadowedUnreachableClasses += newNode.name
+    } else if (prior != null && localClassVerdictEnabled && newNode.name in shadowedUnreachableClasses) {
+      // Registered by an earlier push of an edit like the one above: still no dispatch entry.
+      if (installedCodeDiffers(newNode.name, classBytes)) {
+        unreachableEdit = true
+        unreachableEditSeen = pushedDigest != null && notReloadableDigests.put(newNode.name, pushedDigest) == pushedDigest
+      } else {
+        notReloadableDigests.remove(newNode.name)
+      }
+    }
+    if (unreachableEdit) {
+      HotLog.w(
+        TAG,
+        "swap shadow ${newNode.name} — NOT HOT RELOADABLE: an anonymous or local class with no dispatch entry, so the " +
+          "code compiled into the app keeps running its installed body; shadowed for interpreted callers only, not " +
+          "recorded as held, a rebuild and reinstall applies it" +
+          (if (unreachableEditSeen) " (reported before at these bytes)" else ""),
+      )
+    }
+    // An anonymous or local class the build gave a dispatch entry (`-Photswan.localClassShims=true`) and the install-time
+    // DEX defines is created by compiled code with its installed constructors and fields. A push that changes that
+    // layout (a lambda that starts capturing a property, an added override) cannot apply to the objects that code makes:
+    // installed, the new bodies would read fields those objects lack (#95).
+    // A sibling's own classes (`Foo$_INTERP$bar$1`) and coroutine classes are created by interpreted code and keep their
+    // own rules.
+    if (prior != null && localClassVerdictEnabled && isLocalOrAnonymousClass(newNode) &&
+      newNode.name !in shadowedUnreachableClasses &&
+      newNode.superName !in COROUTINE_IMPL_SUPERS && "\$_INTERP\$" !in newNode.name &&
+      "ComposableSingletons\$" !in newNode.name && artClassProbe?.invoke(newNode.name) == true
+    ) {
+      val change = installedLayoutChange(newNode)
+      if (change == null) {
+        // Back at the installed layout, a later return to this edit is a new edit, not one reported before.
+        notReloadableDigests.remove(newNode.name)
+      } else {
+        val seen = pushedDigest != null && notReloadableDigests.put(newNode.name, pushedDigest) == pushedDigest
+        HotLog.w(
+          TAG,
+          "swap skip register ${newNode.name} — NOT HOT RELOADABLE: $change since the install, and the objects the " +
+            "app's compiled code creates keep the installed layout; not recorded as held, a rebuild and reinstall " +
+            "applies it" + (if (seen) " (reported before at these bytes)" else ""),
+        )
+        return ComposableKeyDelta(
+          structuralKeys = emptyList(),
+          bodyChangedKeys = emptyList(),
+          installed = false,
+          notReloadable = true,
+          notReloadableSeen = seen,
+        )
+      }
     }
     // A new or changed `<clinit>` means a static initializer changed: force a whole-tree recompose.
     // Noise-tolerant here so a pure group-key shift does not trigger one, while the `clinitGuard`
@@ -1229,7 +1358,10 @@ public class ClassTable {
     // Record what the process now holds, so the next held-class query answers about the reload.
     // Only when nothing was declined: a declined method keeps another body, so the class is not
     // what arrived.
-    if (declinedMethods.isEmpty()) {
+    if (unreachableEdit) {
+      // Compiled code runs the installed body, so the process does not hold these bytes.
+      appliedDigests.remove(newNode.name)
+    } else if (declinedMethods.isEmpty()) {
       declinedBodyClasses.remove(newNode.name)
       pushedDigest?.let { appliedDigests[newNode.name] = it }
     } else {
@@ -1252,6 +1384,9 @@ public class ClassTable {
       codeRemovedMethods = codeRemoved,
       superTypesChanged = superTypesChanged,
       firstInterpreted = shadowRegistered,
+      installed = !unreachableEdit,
+      notReloadable = unreachableEdit,
+      notReloadableSeen = unreachableEditSeen,
     )
   }
 
@@ -1299,6 +1434,7 @@ public class ClassTable {
     // Not held at all any more, so no digest either.
     appliedDigests.remove(internalName)
     declinedBodyClasses.remove(internalName)
+    shadowedUnreachableClasses.remove(internalName)
   }
 
   /** Number of registered classes. */
@@ -1307,6 +1443,15 @@ public class ClassTable {
   internal companion object {
     private const val TAG: String = "HotSwanV2"
     private const val ACC_STATIC = 0x0008
+    private const val ACC_PRIVATE = 0x0002
+
+    /** The coroutine state-machine supers; those classes have the coroutine shim, whose push rules are its own. */
+    private val COROUTINE_IMPL_SUPERS = setOf(
+      "kotlin/coroutines/jvm/internal/SuspendLambda",
+      "kotlin/coroutines/jvm/internal/RestrictedSuspendLambda",
+      "kotlin/coroutines/jvm/internal/ContinuationImpl",
+      "kotlin/coroutines/jvm/internal/BaseContinuationImpl",
+    )
 
     /**
      * The digest both ends of the held-class query use. Must match the host's
@@ -1375,6 +1520,34 @@ public class ClassTable {
         it.name == "<init>" && (it.access and ACC_STATIC) == 0
       } == true
       return hasInstanceCtor
+    }
+
+    /**
+     * True for an anonymous or local class: one with a JVM `EnclosingMethod` attribute, which only the code around it
+     * can name. kotlinc gives every anonymous object, SAM-converted lambda class and class the bytecode inliner copies
+     * out of an inline function (`Foo$special$$inlined$map$1$2`) one.
+     */
+    internal fun isLocalOrAnonymousClass(node: ClassNode): Boolean = node.outerClass != null
+
+    /**
+     * `adb shell setprop debug.hotswan.localClassVerdict false` (31 characters, the property-name limit before API 26),
+     * `-Dhotswan.localClassVerdict=false` elsewhere; the Android property wins when set.
+     */
+    internal const val LOCAL_CLASS_VERDICT_PROPERTY: String = "debug.hotswan.localClassVerdict"
+
+    /**
+     * Kill switch for the not-hot-reloadable verdict on an edited anonymous or local class with no dispatch entry
+     * ([ComposableKeyDelta.notReloadable]), on by default. Off shadow-registers it as before #95: the
+     * reload reads as applied and the app holds the bytes, while compiled callers keep running the installed body.
+     * Read once at class init (relaunch the app after `setprop`); a `var` so tests can flip it.
+     */
+    @Volatile
+    internal var localClassVerdictEnabled: Boolean = readLocalClassVerdictFlag()
+
+    internal fun readLocalClassVerdictFlag(): Boolean {
+      val raw = ArtBridgePlatform.readSystemProperty(LOCAL_CLASS_VERDICT_PROPERTY)?.takeIf { it.isNotBlank() }
+        ?: System.getProperty("hotswan.localClassVerdict", "true")
+      return raw.lowercase() !in setOf("false", "0", "off", "no")
     }
 
     /**

@@ -37,7 +37,7 @@ import java.io.File
  *
  * This pins both halves of the discrimination:
  *  1. a body that is a lowered restartable composable (it has the `startRestartGroup` envelope) but whose
- *     composer holder is unrecognizable gives `COMPOSER_HOLDER_UNRECOGNIZED`, plus its own `STRONG_WARNING`
+ *     composer holder is unrecognizable gives `COMPOSER_HOLDER_UNRECOGNIZED`, plus its own `FIXED_WARNING`
  *     separate from the summary line, saying that reload is disabled and that it is a version incompatibility
  *     rather than a fault in the user's code;
  *  2. a body with no envelope at all still gives the benign `NO_COMPOSER_LOCAL`, and no strong warning. This
@@ -156,8 +156,8 @@ class AdapterComposerHolderContractTest {
       reasons["demo.NoEnvelope"],
     )
 
-    // ── What the user sees: a dedicated STRONG_WARNING, separate from the summary line. ──────────────────
-    val strong = r.messages.filter { it.startsWith("STRONG_WARNING") && "HotSwan" in it }
+    // ── What the user sees: a dedicated FIXED_WARNING, separate from the summary line. ──────────────────
+    val strong = contractBreaks(r)
     assertEquals(
       "exactly ONE dedicated strong warning must be emitted for the contract break (not one per " +
         "composable — a module with 50 of them must not print 50 lines); got $strong",
@@ -234,9 +234,9 @@ class AdapterComposerHolderContractTest {
       reasons["demo.EnclosesNestedEnvelope"],
     )
     assertTrue(
-      "no strong warning may be emitted for a healthy build — under `allWarningsAsErrors` this would FAIL " +
-        "the user's compile; got ${r.messages.filter { it.startsWith("STRONG_WARNING") }}",
-      r.messages.none { it.startsWith("STRONG_WARNING") && "HotSwan" in it },
+      "no contract break may be reported for a healthy build, or the alarm stops meaning anything; got " +
+        "${r.messages.filter { it.startsWith("FIXED_WARNING") }}",
+      contractBreaks(r).isEmpty(),
     )
   }
 
@@ -276,9 +276,9 @@ class AdapterComposerHolderContractTest {
     // 0 adapted here too, so the only thing separating this from a catastrophic blackout is the strong
     // warning's absence. That is the discrimination this mechanism exists to provide.
     assertTrue(
-      "no strong warning may be emitted when every exclusion is benign; got " +
-        r.messages.filter { it.startsWith("STRONG_WARNING") },
-      r.messages.none { it.startsWith("STRONG_WARNING") && "HotSwan" in it },
+      "no contract break may be reported when every exclusion is benign; got " +
+        r.messages.filter { it.startsWith("FIXED_WARNING") },
+      contractBreaks(r).isEmpty(),
     )
   }
 
@@ -287,6 +287,13 @@ class AdapterComposerHolderContractTest {
    * unaddressable, spelled out here because it is the reason the shape stays refused.
    */
   private val ANON_MEMBER_FQNAME = "demo.anon.<no name provided>.Member"
+
+  /**
+   * The contract-break warnings in [r]. Every HotSwan warning is a `FIXED_WARNING` (#93), the module's
+   * `0/N adapted` summary line included, so the break is told apart by what it says, as the user tells them apart.
+   */
+  private fun contractBreaks(r: K2PluginCompiler.Result): List<String> =
+    r.messages.filter { it.startsWith("FIXED_WARNING") && "whose group composer HotSwan could not identify" in it }
 
   private fun exclusionsJson(r: K2PluginCompiler.Result): String =
     File(r.moduleBuildDir, AdapterSubjectsManifestWriter.EXCLUSIONS_RELATIVE_PATH)

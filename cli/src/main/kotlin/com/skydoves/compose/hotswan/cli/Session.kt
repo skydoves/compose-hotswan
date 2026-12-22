@@ -60,6 +60,38 @@ internal data class AndroidApp(
   val heartbeat: Messages.Heartbeat,
 ) {
   val socket: AppSocket get() = AppSocket(hostPort)
+
+  /** The answering process as `name (pid N)`, or null when the runtime does not report it. */
+  val process: String? get() = describeProcess(heartbeat)
+
+  companion object {
+    fun describeProcess(heartbeat: Messages.Heartbeat): String? =
+      heartbeat.processName.takeIf { it.isNotBlank() }?.let { if (heartbeat.pid > 0) "$it (pid ${heartbeat.pid})" else it }
+
+    /**
+     * `pkg:worker (pid 1234)` when the app proves the server that answered hosts none of its Activities
+     * (#101), else null. A runtime too old to report either side yields null, as before.
+     */
+    fun nonUiProcessOf(heartbeat: Messages.Heartbeat): String? {
+      val ui = heartbeat.uiProcesses.filter { it.isNotBlank() }
+      if (heartbeat.processName.isBlank() || ui.isEmpty() || heartbeat.processName in ui) return null
+      return describeProcess(heartbeat)
+    }
+
+    /**
+     * What the CLI says before it reloads into such a process; null otherwise. Only a process the manifest gives no
+     * Activity gets here, so "not on screen" is a fact about it, and turning the gate back on is the whole remedy.
+     */
+    fun nonUiProcessWarning(heartbeat: Messages.Heartbeat): String? = nonUiProcessOf(heartbeat)?.let { process ->
+      "the HotSwan server that answered for ${heartbeat.packageName.ifBlank { "the app" }} is $process, which hosts " +
+        "none of the app's Activities (they run in ${heartbeat.uiProcesses.joinToString()}): the app's process gate " +
+        "is off (debug.hotswan.processGate), so that process took files/hotswan_v2_port and a reload there is not on " +
+        "screen. " + PROCESS_GATE_REMEDY
+    }
+
+    const val PROCESS_GATE_REMEDY: String =
+      "Run `adb shell setprop debug.hotswan.processGate true` and restart the app (`hotswan run`)."
+  }
 }
 
 /**
@@ -272,7 +304,8 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
     val root = requireRoot()
     val ws = requireWorkspace()
     val cached = ws.cachedModel()
-    if (!refresh && cached != null && cached.second == Fingerprint.of(root, cached.first)) {
+    val gradleArgs = userGradleArgs()
+    if (!refresh && cached != null && cached.second == Fingerprint.of(root, cached.first, gradleArgs = gradleArgs)) {
       cachedModel = cached.first
       return cached.first
     }
@@ -289,7 +322,7 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
     val run = try {
       Gradle.run(
         root,
-        listOf(
+        gradleArgs + listOf(
           "--init-script",
           script.absolutePath,
           "-Photswan.cli.discoveryOut=${result.absolutePath}",
@@ -310,13 +343,19 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
     if (!result.isFile) {
       throw CliFailure(
         ExitCode.NOT_READY,
-        "Could not read the Gradle project: ${run.whatWentWrong ?: "Gradle exited ${run.exitCode}"}",
-        "See ${relativize(log.path, root)}; `./gradlew help` must succeed in ${root.path}.",
+        "Could not read the Gradle project: ${run.whatWentWrong ?: firstGradleLine(run.lines) ?: "Gradle exited ${run.exitCode}"}",
+        if (gradleArgs.isEmpty()) {
+          "See ${relativize(log.path, root)}; `./gradlew help` must succeed in ${root.path}."
+        } else {
+          // A Gradle argument the user gave can be the cause, and plain `./gradlew help` would then succeed.
+          "See ${relativize(log.path, root)}; `./gradlew ${gradleArgs.joinToString(" ")} help` must succeed in " +
+            "${root.path}. Those Gradle arguments come from --gradle-arg and \"gradleArgs\" in .hotswan/cli/config.json."
+        },
       )
     }
     val model = ProjectModel.parse(result.readText())
     result.delete()
-    ws.saveModel(model, Fingerprint.of(root, model))
+    ws.saveModel(model, Fingerprint.of(root, model, gradleArgs = gradleArgs))
     out.debug("discovered ${model.modules.size} module(s) in ${formatMs(run.elapsedMs)}")
     cachedModel = model
     return model
@@ -329,6 +368,13 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
    */
   private fun isolatedProjectsDiscoveryArgs(root: File): List<String> =
     if (usesIsolatedProjects(root)) listOf("-P$DISCOVERY_ISOLATED_PROPERTY=true") else emptyList()
+
+  /**
+   * Arguments for every Gradle build the CLI starts, the project read included (#98): `gradleArgs` in
+   * `.hotswan/cli/config.json`, then each `--gradle-arg`. A build that applies HotSwan only behind a property
+   * (`-Plts.hotswan=true`) needs it on the project read too, or no module applies the plugin.
+   */
+  fun userGradleArgs(): List<String> = workspace?.configList("gradleArgs").orEmpty() + args.values("gradle-arg")
 
   /**
    * The environment for a Gradle child. When the user has no `JAVA_HOME`, Gradle falls back to whatever

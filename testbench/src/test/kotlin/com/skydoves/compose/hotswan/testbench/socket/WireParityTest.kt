@@ -163,6 +163,9 @@ class WireParityTest {
     "skippedRClasses" to Expect("ok", Kind.ARRAY, listOf("com/app/R\$id", "com/app/R\$string")),
     "reconciledMethods" to Expect("ok", Kind.ARRAY, listOf("com/app/Kt.render(I)V", "com/app/Kt.x()V")),
     "refusedClasses" to Expect("ok", Kind.ARRAY, listOf("com/app/DexResident")),
+    // #95: the classes the app cannot run, and those of them it already reported.
+    "notReloadableClasses" to Expect("ok", Kind.ARRAY, listOf("com/app/Vm\$special\$\$inlined\$map\$1\$2", "com/app/Vm\$1")),
+    "notReloadableSeenClasses" to Expect("ok", Kind.ARRAY, listOf("com/app/Vm\$1")),
     "message" to Expect("ok", Kind.STRING, "2 class(es) skipped — reinstall for them"),
     // `RestartRequired`: the refuse path the pusher turns into a build failure naming the reason.
     "reason" to Expect("restart_required", Kind.STRING, "buildId mismatch: latched by an earlier push"),
@@ -184,6 +187,8 @@ class WireParityTest {
       reconciledMethods = listOf("com/app/Kt.render(I)V", "com/app/Kt.x()V"),
       refusedClasses = listOf("com/app/DexResident"),
       message = "2 class(es) skipped — reinstall for them",
+      notReloadableClasses = listOf("com/app/Vm\$special\$\$inlined\$map\$1\$2", "com/app/Vm\$1"),
+      notReloadableSeenClasses = listOf("com/app/Vm\$1"),
     ),
   )
 

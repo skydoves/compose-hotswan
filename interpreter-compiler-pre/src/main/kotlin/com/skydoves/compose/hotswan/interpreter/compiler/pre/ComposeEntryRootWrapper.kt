@@ -247,7 +247,7 @@ public class ComposeEntryRootWrapper(
     val target = hotSwanEntryByArity[args.size]
     if (target == null) {
       report(
-        CompilerMessageSeverity.STRONG_WARNING,
+        CompilerMessageSeverity.FIXED_WARNING,
         "found this app's Compose entry (`$SOURCE_CALLEE`) but could not resolve a matching " +
           "`$TARGET_CALLEE` overload taking ${args.size} argument(s), so the entry was LEFT UNWRAPPED and " +
           "iOS hot reload is OFF for it: nothing installs `HotSwanReloadableRoot`, and a delivered reload " +
@@ -267,7 +267,7 @@ public class ComposeEntryRootWrapper(
     val swapped = swap(call, args, target)
     if (swapped == null) {
       report(
-        CompilerMessageSeverity.STRONG_WARNING,
+        CompilerMessageSeverity.FIXED_WARNING,
         "found this app's Compose entry (`$SOURCE_CALLEE`) and resolved `$TARGET_CALLEE`, but their " +
           "parameter shapes did not line up, so the entry was LEFT UNWRAPPED and iOS hot reload is OFF for " +
           "it. This is a HotSwan compiler/runtime version skew, not something to fix in your code — align " +
@@ -366,15 +366,15 @@ public class ComposeEntryRootWrapper(
    * Reports at compile time an entry the warm restart cannot re-invoke. The container calls the entry as a zero-argument
    * ObjC class method on `<FileStem>Kt` and embeds the result only if it is a `UIViewController`, so the entry must be
    * top-level, take no value parameters, and return a `UIViewController`; otherwise the failure would only show as a
-   * device log line after a successful-looking delivery. `STRONG_WARNING`, not `ERROR`: debug tooling must never fail a
-   * build, but the message must survive `-nowarn`. `@Throws` entries are fine: the `NSError**` is not a Kotlin parameter.
+   * device log line after a successful-looking delivery. `FIXED_WARNING`, not `ERROR`: debug tooling must never fail a
+   * build, `-Werror` included (#93), but the message must survive `-nowarn`. `@Throws` entries are fine: the `NSError**` is not a Kotlin parameter.
    */
   private fun reportEntryShape(call: IrCall) {
     val entry = currentEntryDeclaration
     if (entry == null) {
       // No enclosing top-level declaration: the entry is not exported on the file facade.
       report(
-        CompilerMessageSeverity.STRONG_WARNING,
+        CompilerMessageSeverity.FIXED_WARNING,
         "this `$SOURCE_CALLEE` entry is not declared at the TOP LEVEL of its file. HotSwan's iOS warm " +
           "restart re-invokes the entry as a zero-argument Objective-C class method on the file-facade " +
           "class `${currentFacade ?: "<FileStem>Kt"}`, and only top-level declarations are exported there — " +
@@ -398,7 +398,7 @@ public class ComposeEntryRootWrapper(
       append('`')
     }
     report(
-      CompilerMessageSeverity.STRONG_WARNING,
+      CompilerMessageSeverity.FIXED_WARNING,
       "the Compose entry `${entry.name.asString()}` cannot be re-invoked by HotSwan's iOS warm restart. " +
         "A reload `dlopen`s a fresh framework and calls the entry there as a ZERO-ARGUMENT Objective-C " +
         "class method on the file-facade class `${currentFacade ?: "<FileStem>Kt"}`, embedding the result " +
@@ -494,7 +494,7 @@ public class ComposeEntryRootWrapper(
     if (hosted == null) {
       // Root-wrapped, so the socket fast path works, but nothing consumes a delivered framework: degraded, not dead.
       report(
-        CompilerMessageSeverity.WARNING,
+        CompilerMessageSeverity.FIXED_WARNING,
         "this app's Compose entry was root-wrapped, but the warm-restart CONTAINER " +
           "(`$HOST_CONTAINER_CALLEE`) could not be injected" +
           (if (currentFacade == null) " (the file facade could not be derived)" else "") +

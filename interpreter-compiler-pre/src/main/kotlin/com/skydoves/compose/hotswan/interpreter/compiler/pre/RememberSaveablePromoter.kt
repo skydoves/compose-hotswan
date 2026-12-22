@@ -769,7 +769,7 @@ public class RememberSaveablePromoter(
 
   /**
    * Reports the module's refusals: an INFO line with the promotion ratio and a type histogram whenever the module has a
-   * plain `remember`, and one WARNING listing value-shaped refusals ([isValueShaped]), which have an actionable remedy.
+   * plain `remember`, and one `FIXED_WARNING` listing value-shaped refusals ([isValueShaped]), which have an actionable remedy.
    * Live handles stay at INFO so the warning keeps its meaning. Reported through the message collector (the Kotlin daemon
    * swallows plugin stdout), capped, deterministic, and never failing the build.
    */
@@ -807,7 +807,7 @@ public class RememberSaveablePromoter(
     val more = surprising.size - MAX_REPORTED_REFUSALS
     runCatching {
       collector.report(
-        CompilerMessageSeverity.WARNING,
+        CompilerMessageSeverity.FIXED_WARNING,
         "[HotSwan v2] ${surprising.size} plain `remember`(s) hold VALUE state HotSwan cannot persist " +
           "across an iOS warm-restart reload — each one silently resets to its `init` on every reload, " +
           "with no signal on the device (a refused slot never reaches the save registry, so it appears " +
@@ -826,7 +826,7 @@ public class RememberSaveablePromoter(
  *
  * @property line 1-based source line, or 0 when the offset could not be resolved.
  * @property scope the enclosing declaration's name.
- * @property valueShaped whether the type is value state (see `isValueShaped`); decides WARNING vs INFO.
+ * @property valueShaped whether the type is value state (see `isValueShaped`); decides FIXED_WARNING vs INFO.
  */
 internal data class PromoteRefusal(
   val file: String,

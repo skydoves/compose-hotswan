@@ -148,6 +148,20 @@ internal object ReloadVerdict {
         )
       }
       if (legs.all { it.outcome == "NO_CLASSES" }) {
+        // Nothing new reached the app, but an edit it reported earlier is still not in it. The IDE's push on save
+        // usually got there first and was told so, which leaves this re-run as the only answer the CLI sees, so it
+        // must not read as success (#95). `--restart` restarts for it too ([restartApplies]).
+        val pending = legs.flatMap { it.pendingRebuild }.distinct()
+        if (pending.isNotEmpty()) {
+          return ReloadResult(
+            ReloadOutcome.NOT_RELOADABLE,
+            "nothing new to push, and the app still runs the installed code of ${pending.joinToString()} " +
+              "(edited earlier, not hot reloadable)",
+            "`hotswan run` rebuilds and reinstalls to run the edit, or `hotswan reload --restart`.",
+            legs,
+            emptyList(),
+          )
+        }
         // The task says why: no class changed, or the app already holds them (the IDE pushed this edit on save).
         val why = gradle.hotswanLines.firstOrNull { it.startsWith("hotReload: no-classes") }?.removePrefix("hotReload: no-classes — ")
           ?: legs.first().message.ifBlank { "no compiled class changed" }
@@ -173,6 +187,44 @@ internal object ReloadVerdict {
   }
 
   private val APPLIED_OUTCOMES = setOf("APPLIED", "PARTIAL", "DELIVERED", "INSTANT")
+
+  /**
+   * Whether a reload with [verdict] may move the change baseline. Not while the app still runs the installed code of
+   * something edited (`pendingRebuild`), as for resource edits: the next reload finds that edit again, so `reload
+   * --restart` with no file named still has something to restart for.
+   */
+  fun advancesBaseline(verdict: ReloadResult): Boolean =
+    verdict.outcome.ok && verdict.legs.none { it.pendingRebuild.isNotEmpty() }
+
+  /**
+   * Whether `reload --restart` rebuilds and relaunches for [verdict]: the edit needs a fresh process, crashed the app,
+   * or the app still runs the installed code of something edited. The last includes an edit an earlier reload already
+   * reported (`pendingRebuild`): a re-run asks for exactly that restart, and the app re-receiving the same bytes is no
+   * reason to say there is nothing to do (#95).
+   */
+  fun restartApplies(verdict: ReloadResult): Boolean =
+    verdict.outcome in setOf(ReloadOutcome.RESTART_REQUIRED, ReloadOutcome.APP_CRASHED, ReloadOutcome.NOT_RELOADABLE) ||
+      (verdict.outcome !in setOf(ReloadOutcome.COMPILE_ERROR, ReloadOutcome.FAILED) && verdict.legs.any { it.pendingRebuild.isNotEmpty() })
+
+  /**
+   * [verdict] for a reload whose app answered from a process hosting none of its Activities ([processWarning] set: the
+   * app's process gate is off, #101). Every remedy that rebuilds or restarts sends the next reload to the
+   * same process, so the gate is the remedy for any failure; a compile error keeps its own, since the code is wrong
+   * wherever it lands.
+   */
+  fun withProcessGateRemedy(verdict: ReloadResult, processWarning: String?): ReloadResult =
+    if (processWarning == null || verdict.outcome.ok || verdict.outcome == ReloadOutcome.COMPILE_ERROR) {
+      verdict
+    } else {
+      ReloadResult(verdict.outcome, verdict.message, AndroidApp.PROCESS_GATE_REMEDY, verdict.legs, verdict.errors)
+    }
+
+  /**
+   * Whether `reload --restart` rebuilds and relaunches: [restartApplies], and never while [processWarning] is set, since
+   * the relaunched app hands the port file to the same process again and the rebuild changes nothing on screen.
+   */
+  fun selfHeals(verdict: ReloadResult, processWarning: String?): Boolean =
+    processWarning == null && restartApplies(verdict)
 
   fun isStale(leg: ReceiptLeg): Boolean =
     leg.outcome == "NOTHING_APPLIED" || leg.outcome == "UNCONSUMED" ||
@@ -436,6 +488,10 @@ internal class ReloadCommand(private val s: Session) {
     ws.setConfig("app", app.packageName)
     ws.setState(mapOf("device" to device.serial))
     checkVersion(model, app.heartbeat.hotswanVersion)
+    // Said up front and again with the result (#101): the push follows the port file to this process,
+    // and the render verdict then reports that nothing there is on screen.
+    val processWarning = AndroidApp.nonUiProcessWarning(app.heartbeat)
+    processWarning?.let { out.progress(out.yellow("warning: $it")) }
 
     val appModule = appModuleFor(model, app.packageName)
     val task = when (val pick = TaskPicker.android(appModule, variantFor(ws, appModule, app.packageName))) {
@@ -496,7 +552,9 @@ internal class ReloadCommand(private val s: Session) {
       )
       val receipt = Receipt.readFresh(root, t0, tasks)
       receipt?.let { copyReceipt(root, run) }
-      var verdict = ReloadVerdict.of(receipt, gradle)
+      // A rebuild or a restart alone does not help here: the same process takes the port file again until the gate is
+      // back on.
+      var verdict = ReloadVerdict.withProcessGateRemedy(ReloadVerdict.of(receipt, gradle), processWarning)
 
       val pidAfter = adb.pid(device.serial, app.packageName)
       // Only a pid both reads could see counts: a failed adb call is "unknown", never a crash.
@@ -512,7 +570,12 @@ internal class ReloadCommand(private val s: Session) {
         )
       }
 
-      if (args.has("restart") && verdict.outcome in setOf(ReloadOutcome.RESTART_REQUIRED, ReloadOutcome.APP_CRASHED, ReloadOutcome.NOT_RELOADABLE)) {
+      val restartSkipped = if (args.has("restart") && processWarning != null && ReloadVerdict.restartApplies(verdict)) {
+        "--restart did not rebuild: the app's process gate is off, so the relaunched app would hand reloads to the same process"
+      } else {
+        null
+      }
+      if (args.has("restart") && ReloadVerdict.selfHeals(verdict, processWarning)) {
         val shots = runCatching { beforeShots?.get(60, TimeUnit.SECONDS) }.getOrNull().orEmpty()
         val treeBefore = runCatching { beforeTree?.get(30, TimeUnit.SECONDS) }.getOrNull()
         return selfHeal(root, ws, model, changes, t, shots, treeBefore, why = verdict.message.lines().first().take(160))
@@ -544,11 +607,12 @@ internal class ReloadCommand(private val s: Session) {
         }
       }
       val log = LogCapture.android(adb, device.serial, deviceEpoch, listOfNotNull(pidBefore.pid, pidAfter.pid).distinct(), run)
-      if (verdict.outcome.ok && !crashed) save(ws, advance?.copy(session = app.heartbeat.sessionId))
+      if (!crashed && ReloadVerdict.advancesBaseline(verdict)) save(ws, advance?.copy(session = app.heartbeat.sessionId))
       val env = EnvInfo.android(adb, device, app, model)
       return print(
         verdict.outcome, verdict.message, verdict.remedy, receipt, tasks, changes, verdict.errors,
-        System.currentTimeMillis() - t0, gradle, screen, log, run, Target.ANDROID, env, extraWarning = screenProblem,
+        System.currentTimeMillis() - t0, gradle, screen, log, run, Target.ANDROID, env,
+        extraWarnings = listOfNotNull(processWarning, restartSkipped, screenProblem),
       )
     } finally {
       pool.shutdownNow()
@@ -860,6 +924,7 @@ internal class ReloadCommand(private val s: Session) {
     val ticker = Ticker(out) { "$current  ${formatMs(System.currentTimeMillis() - started)}" }
     try {
       val gradleArgs = buildList {
+        addAll(s.userGradleArgs())
         addAll(tasks)
         if (tasks.size > 1) add("--continue")
         add("--no-configure-on-demand")
@@ -915,7 +980,7 @@ internal class ReloadCommand(private val s: Session) {
     run: File?,
     target: Target,
     env: EnvInfo?,
-    extraWarning: String? = null,
+    extraWarnings: List<String> = emptyList(),
     extra: JsonObject? = null,
   ): Int {
     val root = s.root
@@ -924,10 +989,12 @@ internal class ReloadCommand(private val s: Session) {
     val stages = legs.firstOrNull()?.stages.orEmpty()
     val timing = Timing.of(elapsedMs, gradle, stages, tasks, screen?.elapsedMs)
     // An earlier edit to code HotSwan does not hot reload is still not in the app: said on every reload until a rebuild.
-    val pending = legs.flatMap { it.pendingRebuild }.distinct().takeIf { it.isNotEmpty() }?.let {
+    // Not when the verdict is that edit already: its message names the classes.
+    val pendingIsTheVerdict = outcome == ReloadOutcome.NOT_RELOADABLE && legs.all { it.outcome == "NO_CLASSES" }
+    val pending = legs.flatMap { it.pendingRebuild }.distinct().takeIf { it.isNotEmpty() && !pendingIsTheVerdict }?.let {
       "still running the installed code of ${it.joinToString()} (edited earlier, not hot reloadable); `hotswan run` rebuilds"
     }
-    val warnings = changes.warnings + changes.skipped.map { "skipped $it" } + listOfNotNull(screen?.warning, extraWarning, pending)
+    val warnings = changes.warnings + changes.skipped.map { "skipped $it" } + listOfNotNull(screen?.warning) + extraWarnings + listOfNotNull(pending)
 
     // A compile error is the user's own code: no issue report unless asked for.
     val wantsReport = args.has("report") || (!outcome.ok && outcome != ReloadOutcome.COMPILE_ERROR)

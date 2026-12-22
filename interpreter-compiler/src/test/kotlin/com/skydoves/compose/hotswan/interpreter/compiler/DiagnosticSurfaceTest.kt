@@ -37,9 +37,10 @@ import java.io.File
  *     dropped leaves *"the previous build's manifest, read as current"*, which downstream gates cannot
  *     distinguish from a fresh one. A failed write must leave the file absent and say so.
  *
- * Severity is asserted, not just presence: `STRONG_WARNING` is the only warning severity that survives
- * `-nowarn`, which is the property "your hot reloads do nothing" needs. Conversely a healthy build must emit
- * none of them, because under `allWarningsAsErrors` a false positive fails a user's compile.
+ * Severity is asserted, not just presence: `FIXED_WARNING` is shown at default verbosity, survives `-nowarn`,
+ * which the property "your hot reloads do nothing" needs, and is the one warning `-Werror` does not count, so
+ * every compile here runs under `allWarningsAsErrors` and must still succeed (#93). A healthy
+ * build must still emit none of them: a false positive would tell the user reload is down when it is not.
  */
 class DiagnosticSurfaceTest {
 
@@ -58,7 +59,11 @@ class DiagnosticSurfaceTest {
     """,
   )
 
-  /** The registry the injector fills. Present ⇒ healthy module; absent ⇒ the EXIT registrars are no-ops. */
+  /**
+   * The registries the injector fills. Present ⇒ healthy module; without `HotSwanExitRegistry` the EXIT registrars are
+   * no-ops. The function and value-EXIT registries are here so a healthy module is one with a current runtime, which
+   * reports no older-runtime warning either.
+   */
   private val registrySource = "Registry.kt" to """
     package com.skydoves.compose.hotswan.reload
     import androidx.compose.runtime.Composer
@@ -66,6 +71,10 @@ class DiagnosticSurfaceTest {
       fun register(id: Int, invoker: (Array<Any?>, Composer, Int) -> Unit) {}
       fun registerContent(id: Int, invoker: (Array<Any?>, (Composer, Int) -> Unit, Composer, Int) -> Unit) {}
     }
+    object HotSwanValueExitRegistry {
+      fun register(id: Int, invoker: (Array<Any?>, Composer, Int) -> Any?) {}
+    }
+    object HotSwanFunctionRegistry { fun register(id: Int, fn: (Array<Any?>) -> Any?) {} }
   """
 
   /** A hand-declared registrar plus one `@ComposableThunk` EXIT target for it to fill. */
@@ -88,15 +97,16 @@ class DiagnosticSurfaceTest {
       moduleName = "diag",
       sources = sources,
       pluginOptions = listOf("injectReloadAdapter=true"),
+      allWarningsAsErrors = true,
     )
 
   private fun strongWarnings(r: K2PluginCompiler.Result): List<String> =
-    r.messages.filter { it.startsWith("STRONG_WARNING") && "HotSwan" in it }
+    r.messages.filter { it.startsWith("FIXED_WARNING") && "HotSwan" in it }
 
   // ── A missing EXIT registry is reported ────────────────────────────────────────────────────────────
 
   @Test
-  fun `a missing HotSwanExitRegistry is a STRONG_WARNING on the MessageCollector, not a lost println`() {
+  fun `a missing HotSwanExitRegistry is a FIXED_WARNING on the MessageCollector, not a lost println`() {
     // The runtime marker annotations resolve (so the registrar is discovered and filled) but the registry
     // object does not: the skew that leaves every registrar an empty function.
     val r = compile("exit-blackout", runtimeSources + appSources)
@@ -116,18 +126,17 @@ class DiagnosticSurfaceTest {
     assertTrue("must state the user-visible consequence: $msg", "HOT RELOAD WILL DO NOTHING" in msg)
     assertTrue("must point at the remedy (the runtime dependency): $msg", "runtime" in msg)
     // It must be on the collector, at a severity `-nowarn` cannot suppress.
-    assertTrue("must be STRONG_WARNING so `-nowarn` cannot hide it: $msg", msg.startsWith("STRONG_WARNING"))
+    assertTrue("must be FIXED_WARNING so `-nowarn` cannot hide it and `-Werror` cannot fail on it: $msg", msg.startsWith("FIXED_WARNING"))
   }
 
   @Test
-  fun `a healthy module emits no strong warning`() {
+  fun `a healthy module emits no HotSwan warning`() {
     // Same module, registry present. An absence-only assertion would be vacuous on its own, which is why
     // the test above proves the positive first; together they show the signal tracks the condition.
     val r = compile("exit-healthy", runtimeSources + mapOf(registrySource) + appSources)
     assertTrue("compile must succeed: ${r.messages}", r.exitOk)
     assertTrue(
-      "a healthy build must stay silent — under `allWarningsAsErrors` a false positive FAILS the user's " +
-        "compile; got ${strongWarnings(r)}",
+      "a healthy build must stay silent, or the warning stops meaning anything; got ${strongWarnings(r)}",
       strongWarnings(r).isEmpty(),
     )
   }
@@ -167,11 +176,12 @@ class DiagnosticSurfaceTest {
       moduleName = "diag",
       sources = runtimeSources + mapOf(registrySource) + appSources,
       pluginOptions = listOf("injectReloadAdapter=true"),
+      allWarningsAsErrors = true,
     )
     assertTrue("a sidecar failure must NEVER fail the compile: ${r.messages}", r.exitOk)
 
     val warned = r.messages.filter {
-      it.startsWith("WARNING") && "HotSwan" in it && "exit-registrars.json" in it
+      it.startsWith("FIXED_WARNING") && "HotSwan" in it && "exit-registrars.json" in it
     }
     assertEquals("the failed write must be reported exactly once; got $warned", 1, warned.size)
     assertTrue("must say the write failed: ${warned.single()}", "failed to write" in warned.single())
@@ -188,7 +198,7 @@ class DiagnosticSurfaceTest {
 
   @Test
   fun `a failed adapter-subjects manifest write deletes the sidecar and strongly warns`() {
-    // Same forced failure on the sibling sidecar. This one is a STRONG_WARNING because a stale
+    // Same forced failure on the sibling sidecar. This one matters most because a stale
     // `op-stream-adapter-subjects.json` makes the iOS fast-path and IDE pre-gates run the link-free fast
     // phase against a binary with zero reload sites: a push that reports "Applied" over an unchanged screen.
     val workDir = tmp.newFolder("subjects-write-fails")
@@ -200,11 +210,12 @@ class DiagnosticSurfaceTest {
       moduleName = "diag",
       sources = runtimeSources + mapOf(registrySource) + appSources,
       pluginOptions = listOf("injectReloadAdapter=true"),
+      allWarningsAsErrors = true,
     )
     assertTrue("a sidecar failure must NEVER fail the compile: ${r.messages}", r.exitOk)
 
     val warned = r.messages.filter {
-      it.startsWith("STRONG_WARNING") && "HotSwan" in it && "SUBJECT manifest" in it
+      it.startsWith("FIXED_WARNING") && "HotSwan" in it && "SUBJECT manifest" in it
     }
     assertEquals("the failed subjects write must be reported exactly once; got $warned", 1, warned.size)
     assertTrue("must say the write failed: ${warned.single()}", "failed to write" in warned.single())

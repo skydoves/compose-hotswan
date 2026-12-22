@@ -14,9 +14,74 @@
   iOS framework is then built as it is without HotSwan. The IDE leaves such a module out of a save's
   iOS reload and says so once, and asking Gradle for its iOS reload task fails with a message naming
   the option.
+- **`hotswan` passes your Gradle arguments to every build it starts.** A project that applies HotSwan only
+  behind a Gradle property (`-Plts.hotswan=true`, so that `check`, CI and release builds never configure it)
+  could not be reloaded from the CLI: it read the project and ran the reload without that property, and `hotswan
+  doctor` reported that no module applies the plugin. `--gradle-arg <arg>`, repeatable and accepted by every
+  command, and a `gradleArgs` list in `.hotswan/cli/config.json` now go to every Gradle build the CLI runs, the
+  project read included; a change to them reads the project again.
 
 ### Fixed
 
+- **A Service in its own process no longer takes hot reload away from your screen.** When code in a process other than
+  the app's main one (a Service declared with `android:process=":worker"`, for example) ran a function HotSwan
+  rewrote, HotSwan started a second reload server there, and it overwrote the `files/hotswan_v2_port` file that the
+  IDE, `./gradlew :app:hotReloadDebug` and `hotswan reload` find the app through. From then on every edit went to that
+  process, which shows nothing, while the reload reported `rendered` and the screen kept the old code. HotSwan now
+  starts only in a process that hosts one of your app's Activities (read from the manifest, so an Activity declared
+  with its own `android:process` keeps hot reload); every other process runs your code as compiled, as it does without
+  HotSwan, and says once in logcat why. The reload's render check also counts the compositions in the process it
+  reached, so a reload that re-composed nothing no longer reports `rendered`: in a process with no Activity it reports
+  `not-rendered` and names the process, and in one that has not composed its screen yet it says the edit runs when it
+  does. `adb shell setprop debug.hotswan.processGate false` and an app restart let every process start HotSwan as
+  before; a reload that then reaches a process with no Activity is named before it is sent.
+- **A module with `allWarningsAsErrors = true` builds with HotSwan applied.** HotSwan's compiler plugins reported what
+  they noticed as compiler warnings, and `-Werror` counts every warning, so a module that compiles cleanly on its own
+  failed with `warnings found and -Werror specified`: on the iOS simulator over a plain `remember` whose state a full
+  reload resets, or a Compose entry the iOS warm restart cannot re-invoke, and on any target over a reload HotSwan
+  reports as degraded. They are now the Kotlin compiler's `FIXED_WARNING`, which Gradle shows as `w:` and Xcode as
+  `warning:`, which `-nowarn` does not hide, and which `-Werror` does not count, on every Kotlin version HotSwan
+  supports. The messages are unchanged, and the one that says the interpreter runtime on the classpath is older than
+  the plugin, kept at `--info` until now so that it could not fail such a build, is shown again.
+- **A `tailrec` function builds under `allWarningsAsErrors` on Kotlin 2.5.** Kotlin 2.5 checks `tailrec` after the
+  compiler plugins run, and HotSwan had made the function's body a call into the interpreter that no longer calls
+  itself, so the build failed with `A function is marked as tail-recursive but no tail calls are found` on code that
+  is fine. The rewritten function now gives up `tailrec`, and the compiled copy it runs when there is nothing to
+  interpret keeps it, so a deep recursion still loops. `-Photswan.keepCompiledBodies=false` failed the same way and is
+  fixed too.
+- **An app on Compose Multiplatform 1.13 builds from Xcode, with the iOS reload delta tier on.** HotSwan's iOS runtime
+  is built against Compose Multiplatform 1.11 so that it never moves your version, and its klib names every library it
+  was compiled against, among them `ui-uikit-cinterop-utils`, which 1.13 renamed to `ui-uikit-cinterop-objcUtils`.
+  HotSwan read that name as a library the runtime needs, turned the delta tier off for every 1.13 app, and then the
+  packaging step after `embedAndSignAppleFrameworkForXcode` failed Gradle's check of a cache directory that was never
+  created, which failed the Xcode build itself. The runtime uses nothing from that library, so HotSwan now refuses a
+  library missing from the build only when a klib imports from a package that none of the libraries it depends on
+  declares, read with the Kotlin/Native distribution's own `klib` tool, and the packaging step takes its own "tier is
+  off" path when the cache directory or the framework is missing (and fails, naming why, when you run it by name). A
+  library that is really missing, such as `kotlinx-serialization-json` in an app that does not depend on it, still
+  turns the tier off by name, and in the module that links the framework the message names the packages nothing
+  provides and says to add their library there, instead of calling the gap expected.
+- **The Compose Multiplatform version note prints once per build.** Outside the tested range (Compose Multiplatform
+  1.10.0 to 1.12.x) HotSwan prints a heads-up, and it printed it once for every Kotlin Multiplatform module it was
+  applied to, iOS targets or not, nine times in one Android `installDebug`. It now prints once per build, only from
+  a module whose iOS targets HotSwan wires, so not with `iosEnabled = false`.
+- **On Android, an edit to a generated or anonymous class HotSwan cannot reach reads as not hot reloadable instead of
+  applied.** An edit inside a lambda you pass to an inline function in a constructor or property initializer, such as
+  `flowOf(…).map { … }` in a ViewModel, lands in a class kotlinc generates in your module
+  (`DetailsViewModel$special$$inlined$map$1$2`), whose `emit` kotlinx.coroutines calls as compiled code. HotSwan has no
+  entry point into such a class, so the edit never ran, not even for a new ViewModel, while the reload read as applied
+  and a later `hotswan reload --restart` said there was nothing to push. The same held for every anonymous object,
+  local class and class kotlinc generates for a lambda (a `collect { }` inside a coroutine, for example) outside the
+  functions HotSwan hot reloads. An edit to such a class now makes `hotswan reload` answer `NOT_RELOADABLE` (exit 4),
+  naming the class and why in `notReloadable`, and the IDE shows the reload as partial, or as not applied when nothing
+  else changed. The app no longer records the class as held, so `hotswan reload --restart` rebuilds and reinstalls
+  instead of finding nothing to push. Once reported, the class is listed as still running its installed code (a note
+  in the IDE, a warning in the CLI) rather than reported again on every later save. A reload with nothing new to push
+  while such an edit is pending answers `NOT_RELOADABLE` too, and `--restart` restarts for it, an earlier edit to a
+  declaration HotSwan does not hot reload included. Lines added above such a class, which move the source positions
+  Compose writes into it, are not an edit. The check sees classes only: a lambda kotlinc compiles to `invokedynamic`
+  has no class of its own, and an edit to one is not covered. `adb shell setprop debug.hotswan.localClassVerdict
+  false`, then a restart of the app, turns the report off.
 - **Local unit tests run your code as compiled, so MockK mocks and Robolectric tests behave as they do without
   HotSwan.** HotSwan put a module's interpreter baseline on its local unit-test classpath, and since 2.4.2 those of its
   libraries too, so `test<Variant>UnitTest` ran most calls between your classes in HotSwan's interpreter. The
@@ -57,6 +122,14 @@
   one; once it starts it is remembered for the app,
   also by `reload --restart`, and `--activity=` forgets it. `hotswan run --json` reports the
   activity it started.
+- **The CLI's progress lines are UTF-8 off a console.** Since 2.4.1 `--json`, `hotswan mcp` and redirected
+  output are UTF-8, but the progress lines on stderr still used the Windows code page, so under Git Bash the `…`
+  of "Reading the Gradle project" showed as a replacement character, and in a redirected log as `?`. stderr now
+  decides for itself: the console's code page when it is a console (also when only stdout is redirected, as in
+  `hotswan reload --json > out.json` in cmd), UTF-8 everywhere else.
+- **`hotswan reload` shows a run's folder correctly on Windows.** The line with the screenshots printed
+  `.hotswan/C:\path\to\project\.hotswan\runs\...` because it looked for `.hotswan/` with a forward slash; it now
+  prints `.hotswan/runs/<id>` on every platform.
 
 ### In the IDE
 

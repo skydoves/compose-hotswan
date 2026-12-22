@@ -50,7 +50,8 @@ import java.util.zip.Deflater
  *     classes. Dropping them also removes their R8 surface. Genuine-sibling guard (as in `BytecodeExtractorTask`):
  *     `Foo_INTERP.class` is dropped only when `Foo.class` is also in the stream; a hand-written `…_INTERP` class
  *     with no matching owner is kept.
- *  2. Substitutes coroutine-impl subclasses with their shim-rewritten versions. When [coroutineShimDir]
+ *  2. Substitutes coroutine-impl subclasses, and the anonymous and local classes outside rewritten functions
+ *     (#95), with their shim-rewritten versions. When [coroutineShimDir]
  *     ([SuspendLambdaShimRewriteTask]'s `rewrittenOutputDir`) holds a `<internalName>.class`, that copy (whose
  *     `invokeSuspend`/`create`/`invoke` bodies dispatch through `Interpreter.dispatch`, and run the compiled body
  *     the copy keeps where no dispatcher serves the class) replaces the original in the APK. The original state

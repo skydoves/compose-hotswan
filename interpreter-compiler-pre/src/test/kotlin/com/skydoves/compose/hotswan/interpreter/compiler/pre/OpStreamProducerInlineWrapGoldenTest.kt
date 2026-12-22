@@ -318,7 +318,7 @@ class OpStreamProducerInlineWrapGoldenTest {
       if (on) {
         assertEquals(folder, emptyList<String>(), notes)
       } else {
-        assertTrue("$folder: $notes", notes.single().startsWith("WARNING: [HotSwan v2] strong skipping is off in this module"))
+        assertTrue("$folder: $notes", notes.single().startsWith("FIXED_WARNING: [HotSwan v2] strong skipping is off in this module"))
       }
     }
   }

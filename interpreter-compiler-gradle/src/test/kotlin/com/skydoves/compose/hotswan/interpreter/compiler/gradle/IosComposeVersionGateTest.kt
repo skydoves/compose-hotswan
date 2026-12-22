@@ -17,11 +17,15 @@ package com.skydoves.compose.hotswan.interpreter.compiler.gradle
 
 import com.skydoves.compose.hotswan.interpreter.compiler.gradle.InterpreterCompilerGradlePlugin.Companion.iosComposeSupportNote
 import com.skydoves.compose.hotswan.interpreter.compiler.gradle.InterpreterCompilerGradlePlugin.Companion.iosConsumerComposeVersion
+import com.skydoves.compose.hotswan.interpreter.compiler.gradle.InterpreterCompilerGradlePlugin.Companion.warnIosComposeSupportOnce
+import org.gradle.testfixtures.ProjectBuilder
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * **The consumer CMP gate, and the range it enforces.**
@@ -90,6 +94,38 @@ class IosComposeVersionGateTest {
     assertTrue(note.contains("outside every version HotSwan has been run against"))
   }
 
+  /** Issue #99: the note is about the build's Compose, so a build with nine iOS modules prints it once. */
+  @Test
+  fun `the note is logged once per build, not once per module`() {
+    val root = ProjectBuilder.builder().withName("root").build()
+    val modules = (1..9).map { ProjectBuilder.builder().withName("ios$it").withParent(root).build() }
+    assertEquals(listOf(true) + List(8) { false }, modules.map { warnIosComposeSupportOnce(it, "1.13.0") })
+    // Another build logs it again, and a version in the verified band logs nothing at all.
+    val next = ProjectBuilder.builder().withName("app").withParent(ProjectBuilder.builder().withName("r").build()).build()
+    assertFalse(warnIosComposeSupportOnce(next, "1.12.2"))
+    assertTrue(warnIosComposeSupportOnce(next, "1.13.0"))
+  }
+
+  /**
+   * Only a module that wires an iOS target logs it: the call sits in [InterpreterCompilerGradlePlugin]'s iOS runtime
+   * auto-wire, after the checks that leave an unsupported target or Kotlin alone, and the auto-wire runs only behind
+   * the `iosEnabled` gate (`IosEnabledTest` pins that every iOS hook is behind it).
+   */
+  @Test
+  fun `the note is logged from the wired iOS target, behind every check that skips one`() {
+    val code = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
+      .map { File(it, PLUGIN_SOURCE_REL) }.first { it.isFile }.readText()
+    val wire = code.substring(code.indexOf("private fun registerIosRuntimeAutoWire(project: Project)"))
+      .substringBefore("\n  /**")
+    assertEquals("one call site, in the auto-wire", 1, Regex("warnIosComposeSupportOnce\\(").findAll(code).count() - 1)
+    val call = wire.indexOf("warnIosComposeSupportOnce(project, composeVersion)")
+    assertTrue(wire, call > 0)
+    for (check in listOf("IOS_TARGET_NAME_PREFIX", "isHotswanIosRuntimeTarget(", "if (runtimeVersion == null)")) {
+      assertTrue("`$check` must come before the note", wire.indexOf(check) in 1 until call)
+    }
+    assertFalse("nothing logs the note per module any more", "iosComposeSupportNote(" in wire)
+  }
+
   @Test
   fun `reading the version costs no dependency resolution and fails soft`() {
     // The whole reason for the reflection: resolving `androidx.compose.runtime:runtime` off the
@@ -99,5 +135,10 @@ class IosComposeVersionGateTest {
       "an absent ComposeBuildConfig must read as null, so a consumer without CMP is byte-identical",
       iosConsumerComposeVersion(javaClass.classLoader),
     )
+  }
+
+  private companion object {
+    const val PLUGIN_SOURCE_REL =
+      "interpreter-compiler-gradle/src/main/kotlin/com/skydoves/compose/hotswan/interpreter/compiler/gradle/InterpreterCompilerGradlePlugin.kt"
   }
 }

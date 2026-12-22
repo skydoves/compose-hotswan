@@ -50,6 +50,80 @@ class ReloadLogicTest {
     assertEquals(ReloadOutcome.APPLIED, ReloadVerdict.of(receipt(leg("APPLIED")), gradle()).outcome)
   }
 
+  /**
+   * #95: the app names an edited class it cannot run (an inlined `Flow.map` collector with no dispatch
+   * entry). The leg installed nothing, and the verdict must be the restart-worthy NOT_RELOADABLE, never applied or "no
+   * code change".
+   */
+  @Test
+  fun aClassTheAppCannotRunIsNotReloadableAndARestartRebuildsForIt() {
+    val why = "it is an anonymous or local class with no HotSwan entry point"
+    val nothingInstalled = leg("NOTHING_APPLIED", reached = null)
+      .copy(acceptedClasses = 0, notReloadable = listOf("demo.Vm\$special\$\$inlined\$map\$1\$2" to why))
+    val v = ReloadVerdict.of(receipt(nothingInstalled), gradle())
+    assertEquals(ReloadOutcome.NOT_RELOADABLE, v.outcome)
+    assertEquals(ExitCode.RESTART_REQUIRED, v.outcome.exit)
+    assertTrue(v.message, v.message.contains("demo.Vm\$special\$\$inlined\$map\$1\$2 ($why)"))
+    assertTrue("`--restart` rebuilds and relaunches for it", ReloadVerdict.restartApplies(v))
+  }
+
+  /**
+   * The re-run the issue reports: the app re-received bytes it already called not hot reloadable, so the leg carries
+   * them as pending. `--restart` is what the user asked for, so it must restart, whatever the rest of the verdict.
+   */
+  @Test
+  fun aRestartRebuildsForAnEditStillPendingAndOnlyThen() {
+    val pending = listOf("demo.Vm\$special\$\$inlined\$map\$1\$2")
+    fun verdict(vararg legs: ReceiptLeg) = ReloadVerdict.of(receipt(*legs), gradle())
+    assertTrue(ReloadVerdict.restartApplies(verdict(leg("APPLIED").copy(pendingRebuild = pending))))
+    assertTrue(ReloadVerdict.restartApplies(verdict(leg("NOTHING_APPLIED", reached = null).copy(pendingRebuild = pending))))
+    assertTrue(ReloadVerdict.restartApplies(verdict(leg("NO_CLASSES").copy(pendingRebuild = pending))))
+    assertTrue("the earlier rules hold", ReloadVerdict.restartApplies(verdict(leg("RESTART_REQUIRED"))))
+    // Positive controls: nothing pending, nothing to restart for.
+    assertEquals(false, ReloadVerdict.restartApplies(verdict(leg("APPLIED"))))
+    assertEquals(false, ReloadVerdict.restartApplies(verdict(leg("NO_CLASSES"))))
+    // A failed reload is not a reason to rebuild, pending or not.
+    assertEquals(false, ReloadVerdict.restartApplies(verdict(leg("FAILED", failure = "boom").copy(pendingRebuild = pending))))
+    val compileError = ReloadVerdict.of(receipt(leg("APPLIED").copy(pendingRebuild = pending)), gradle(1, "e: file:///p/A.kt:1:1 x"))
+    assertEquals(ReloadOutcome.COMPILE_ERROR, compileError.outcome)
+    assertEquals(false, ReloadVerdict.restartApplies(compileError))
+  }
+
+  /**
+   * The re-run after the IDE's save already pushed the edit: the app answers that it reported these bytes before, so the
+   * push carried nothing new (`NO_CLASSES`) and the edit sits in `pendingRebuild`. Exit 0 would tell an agent the edit
+   * is live while the app runs the installed code.
+   */
+  @Test
+  fun aPushWithNothingNewButAnEditStillPendingIsNotSuccess() {
+    val pending = listOf("demo.Vm\$special\$\$inlined\$map\$1\$2")
+    val v = ReloadVerdict.of(receipt(leg("NO_CLASSES").copy(pendingRebuild = pending)), gradle())
+    assertEquals(ReloadOutcome.NOT_RELOADABLE, v.outcome)
+    assertEquals(ExitCode.RESTART_REQUIRED, v.outcome.exit)
+    assertTrue(v.message, v.message.contains(pending.single()))
+    assertTrue("consistent with `--restart`", ReloadVerdict.restartApplies(v))
+    assertEquals(false, ReloadVerdict.advancesBaseline(v))
+    // Positive controls: nothing pending is still the benign no-op, and an applied edit beside a pending one stays green.
+    assertEquals(ReloadOutcome.NO_CODE_CHANGE, ReloadVerdict.of(receipt(leg("NO_CLASSES")), gradle()).outcome)
+    assertEquals(ReloadOutcome.APPLIED, ReloadVerdict.of(receipt(leg("APPLIED").copy(pendingRebuild = pending)), gradle()).outcome)
+  }
+
+  /**
+   * A green reload that left an edit pending keeps the change baseline, so `hotswan reload --restart` with no file named
+   * finds that edit again and restarts for it instead of answering that nothing changed.
+   */
+  @Test
+  fun aPendingEditKeepsTheBaselineSoARestartWithoutAFileStillFindsIt() {
+    val pending = listOf("demo.Vm\$special\$\$inlined\$map\$1\$2")
+    val applied = ReloadVerdict.of(receipt(leg("APPLIED")), gradle())
+    assertTrue("positive control: a clean reload moves the baseline", ReloadVerdict.advancesBaseline(applied))
+    val withPending = ReloadVerdict.of(receipt(leg("APPLIED").copy(pendingRebuild = pending)), gradle())
+    assertEquals(ReloadOutcome.APPLIED, withPending.outcome)
+    assertEquals(false, ReloadVerdict.advancesBaseline(withPending))
+    assertEquals(false, ReloadVerdict.advancesBaseline(ReloadVerdict.of(receipt(leg("NO_CLASSES").copy(pendingRebuild = pending)), gradle())))
+    assertEquals("a red never moved it", false, ReloadVerdict.advancesBaseline(ReloadVerdict.of(receipt(leg("NOTHING_APPLIED", reached = null)), gradle())))
+  }
+
   @Test
   fun compileErrorsWinOverEverythingElse() {
     val g = gradle(1, "e: file:///p/app/src/A.kt:12:5 Unresolved reference 'colr'.", "BUILD FAILED in 2s")

@@ -111,11 +111,11 @@ public class OpStreamManifestExtension(
       null
     }
     if ((groupKeys || inlineWrap || callGroups) && memo != null && groupKeysCtor == null) {
-      // A warning only for what the user asked for (group keys are opt-in): the inline wrap is on by default, and a
-      // feature nobody asked for must not fail a build that treats warnings as errors.
+      // A warning only for what the user asked for (group keys are opt-in); the inline wrap is on by default, so for it
+      // the line is only information.
       report(
         pluginContext,
-        if (groupKeys) CompilerMessageSeverity.WARNING else CompilerMessageSeverity.INFO,
+        if (groupKeys) CompilerMessageSeverity.FIXED_WARNING else CompilerMessageSeverity.INFO,
         "[HotSwan v2] the HotSwan runtime on this module's classpath has no `${GROUP_KEYS_CLASS_ID.asSingleFqName()}`, " +
           "so the compiled bodies cannot take the interpreted bodies' keys: " +
           (if (groupKeys) "the group keys asked for are off (a first reload re-creates the state under arms, loops and contents), and " else "") +
@@ -132,7 +132,7 @@ public class OpStreamManifestExtension(
       // answer for this one.
       report(
         pluginContext,
-        CompilerMessageSeverity.STRONG_WARNING,
+        CompilerMessageSeverity.FIXED_WARNING,
         "[HotSwan v2] could not resolve this module's build dir, so NO op-stream manifest was written for " +
           "this compile. If an older manifest is still on disk, instant (iOS) reload will refuse it as " +
           "not-from-this-build and fall back to the full reload rather than report a false success.",
@@ -175,7 +175,7 @@ public class OpStreamManifestExtension(
       if (containedFailures > 0) {
         report(
           pluginContext,
-          CompilerMessageSeverity.STRONG_WARNING,
+          CompilerMessageSeverity.FIXED_WARNING,
           "[HotSwan v2] $containedFailures top-level declaration(s) threw while being fingerprinted and " +
             "were dropped from the op-stream manifest. The manifest is marked " +
             "`${OpStreamManifestWriter.STAMP_STATUS_PARTIAL_WALK}`, so instant (iOS) reload will refuse it " +
@@ -560,7 +560,7 @@ public class OpStreamManifestExtension(
     val deleted = existed && runCatching { outputFile.delete() }.getOrDefault(false)
     report(
       pluginContext,
-      CompilerMessageSeverity.STRONG_WARNING,
+      CompilerMessageSeverity.FIXED_WARNING,
       "[HotSwan v2] the op-stream manifest could not be produced for this compile " +
         "(${cause::class.simpleName}: ${cause.message}). " +
         when {
@@ -585,7 +585,7 @@ public class OpStreamManifestExtension(
   }
 
   /**
-   * Writes `op-stream-producer-exclusions.json` and reports one aggregate message (a `WARNING` when no composable is
+   * Writes `op-stream-producer-exclusions.json` and reports one aggregate message (a `FIXED_WARNING` when no composable is
    * covered, `INFO` otherwise) through the message collector, since the Kotlin daemon swallows plugin stdout. Never
    * fails the build.
    */
@@ -618,7 +618,7 @@ public class OpStreamManifestExtension(
     if (subjectCount == 0) return
     val severity =
       if (coveredCount == 0) {
-        CompilerMessageSeverity.WARNING
+        CompilerMessageSeverity.FIXED_WARNING
       } else {
         CompilerMessageSeverity.INFO
       }
@@ -635,7 +635,7 @@ public class OpStreamManifestExtension(
     if (unclassified > 0) {
       runCatching {
         messageCollector.report(
-          CompilerMessageSeverity.STRONG_WARNING,
+          CompilerMessageSeverity.FIXED_WARNING,
           "[HotSwan v2] $unclassified @Composable(s) bailed with an UNCLASSIFIED reason — the op-stream " +
             "producer's reason taxonomy does not model that bail shape. This is a HotSwan gap, not " +
             "something to fix in your code; the sidecar names the IR node" +
@@ -790,7 +790,7 @@ internal fun strongSkippingNote(
     "inside inline contents (`Column {}`)".takeIf { inlineWrap && armed },
     "under arms, loops and contents (the group keys asked for are off)".takeIf { groupKeys && armed },
   )
-  return (if (groupKeys && armed) CompilerMessageSeverity.WARNING else CompilerMessageSeverity.INFO) to
+  return (if (groupKeys && armed) CompilerMessageSeverity.FIXED_WARNING else CompilerMessageSeverity.INFO) to
     "[HotSwan v2] strong skipping is off in this module, so Compose memoizes a lambda only when every capture is " +
     "stable, which the op-stream model does not infer. A body that memoizes a capturing lambda in a group its compiled " +
     "body shares (its own, or a content without a wrapper of ours) is left to the compiled reload" +

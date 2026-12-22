@@ -179,7 +179,7 @@ private const val COMPOSER_HOLDER_UNRECOGNIZED: String = "COMPOSER_HOLDER_UNRECO
 /**
  * The prose for a compiler-contract break, or `""` for every other reason.
  *
- * The adapter explains this one as a `STRONG_WARNING`, which the Kotlin compiler renders as a `w:` line, but
+ * The adapter explains this one as a `FIXED_WARNING`, which the Kotlin compiler renders as a `w:` line, but
  * [HotReloadService] passes `-q` on both of its reload invocations, so only the reason code reaches the IDE,
  * through the exclusions sidecar.
  *

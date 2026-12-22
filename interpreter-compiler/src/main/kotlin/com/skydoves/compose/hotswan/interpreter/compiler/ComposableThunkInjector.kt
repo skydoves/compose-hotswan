@@ -5738,8 +5738,12 @@ internal class ComposableThunkInjector(
   // Gradle log), by consequence:
   //  - [trace]    `LOGGING`: per-spec detail ("did not resolve" is normal), only with `--debug`/`-verbose`.
   //  - [info]     `INFO`: per-module summaries, shown with `--info`.
-  //  - [warn]     `WARNING`: hot reload is degraded (a registration category dropped, a cap hit).
-  //  - [blackout] `STRONG_WARNING`: hot reload does nothing; survives `-nowarn`.
+  //  - [warn]     hot reload is degraded (a registration category dropped, a cap hit).
+  //  - [blackout] hot reload does nothing.
+  // Both are `FIXED_WARNING`: shown on a normal build and under `-nowarn`, and, unlike `WARNING` and
+  // `STRONG_WARNING`, never made an error by `-Werror`, since a feature the user did not ask for must never fail
+  // their build (#93). Like `WARNING`, and unlike `STRONG_WARNING`, kotlinc leaves it out of a compile
+  // that also fails, where the error comes first anyway.
   // All are `runCatching`-wrapped so a diagnostic never fails a compile.
 
   /** Per-spec trace, `LOGGING` (only under `--debug` / `-verbose`). Safe to call per declaration. */
@@ -5749,10 +5753,10 @@ internal class ComposableThunkInjector(
   private fun info(msg: String) = report(CompilerMessageSeverity.INFO, msg)
 
   /** Hot reload is degraded: a category of reload stops working. Visible on a normal build. */
-  private fun warn(msg: String) = report(CompilerMessageSeverity.WARNING, msg)
+  private fun warn(msg: String) = report(CompilerMessageSeverity.FIXED_WARNING, msg)
 
-  /** Hot reload does nothing or HotSwan is broken. `STRONG_WARNING`, so `-nowarn` cannot hide it. */
-  private fun blackout(msg: String) = report(CompilerMessageSeverity.STRONG_WARNING, msg)
+  /** Hot reload does nothing or HotSwan is broken. Visible on a normal build. */
+  private fun blackout(msg: String) = report(CompilerMessageSeverity.FIXED_WARNING, msg)
 
   private fun report(severity: CompilerMessageSeverity, msg: String) {
     runCatching { messageCollector.report(severity, "[HotSwan v2] $msg") }

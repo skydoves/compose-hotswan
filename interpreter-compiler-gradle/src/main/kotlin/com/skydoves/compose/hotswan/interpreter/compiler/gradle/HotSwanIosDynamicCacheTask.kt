@@ -85,6 +85,14 @@ public abstract class HotSwanIosNativeCacheTask : DefaultTask() {
   @get:Optional
   public abstract val backendThreads: Property<Int>
 
+  /**
+   * Whether this module links the target's debug framework, so its closure has to be complete and a gap is the user's to
+   * close, not the expected state of a leaf module ([iosIncompleteClosureReason]).
+   */
+  @get:Input
+  @get:Optional
+  public abstract val linksFramework: Property<Boolean>
+
   /** The single klib directory the compilation produced. */
   protected fun appKlib(): File = appKlibFiles.files.firstOrNull { it.exists() }
     ?: throw GradleException(
@@ -105,6 +113,7 @@ public abstract class HotSwanIosNativeCacheTask : DefaultTask() {
     archiveExtractRoot = File(temporaryDir, "included"),
     info = { logger.info(it) },
     log = { logger.lifecycle(it) },
+    linksFramework = linksFramework.getOrElse(false),
   )
 
   /**
@@ -158,6 +167,8 @@ internal fun iosDynamicCacheDriver(
   depsView: File? = null,
   onKonanMillis: (Long) -> Unit = {},
   reloadView: File? = null,
+  /** Whether this module links the framework; words the incomplete-closure refusal ([iosIncompleteClosureReason]). */
+  linksFramework: Boolean = false,
 ): IosDynamicCacheDriver {
   // Every refusal below is [IosDynamicCacheUnavailable] rather than a bare failure: this topology is on by
   // default on the iOS simulator, so these tasks exist on every module, including ones that can never have a
@@ -184,7 +195,23 @@ internal fun iosDynamicCacheDriver(
     )
   val missing = IosKlibClosure.missingDependencies(closure)
   if (missing.isNotEmpty()) {
-    throw IosDynamicCacheUnavailable(iosIncompleteClosureReason(missing))
+    val tool = konanHome ?: closure.konanHome()
+    val required = IosKlibClosure.requiredMissingDependencies(closure, missing) { klib ->
+      tool?.let { IosKlibImports.importedPackages(it, klib) }
+    }
+    if (required.isNotEmpty()) {
+      throw IosDynamicCacheUnavailable(
+        iosIncompleteClosureReason(
+          missing = missing.filterKeys { it in required },
+          linksFramework = linksFramework,
+          unprovidedPackages = required.mapNotNull { (library, packages) -> packages?.let { library to it } }.toMap(),
+        ),
+      )
+    }
+    info(
+      "hotswan-ios: " + missing.entries.joinToString("; ") { (library, deps) -> "$library names ${deps.joinToString()}" } +
+        ", which this classpath does not have and which it imports nothing from; caching without",
+    )
   }
   val konan = konanHome ?: closure.konanHome()
     ?: throw IosDynamicCacheUnavailable(
@@ -245,19 +272,33 @@ internal class IosDynamicCacheUnavailable(
  * A leaf UI module legitimately does not, and konanc would refuse it with `Unknown library`.
  *
  * So the report says this module has no delta topology of its own, its edits take the full reload, and the
- * ordinary build is unaffected.
+ * ordinary build is unaffected. The module that links the framework ([linksFramework]) is the one place this is not
+ * expected, so there it names the remedy instead (#94).
  */
-internal fun iosIncompleteClosureReason(missing: Map<String, List<String>>): String {
+internal fun iosIncompleteClosureReason(
+  missing: Map<String, List<String>>,
+  linksFramework: Boolean = false,
+  /** Per library, the packages it imports from that none of its dependencies declares, where they could be read. */
+  unprovidedPackages: Map<String, Set<String>> = emptyMap(),
+): String {
   val shown = missing.entries.take(3).joinToString("; ") { (library, deps) ->
-    "$library needs ${deps.joinToString(", ")}"
+    "$library needs ${deps.joinToString(", ")}" +
+      (unprovidedPackages[library]?.let { " and imports from ${it.take(3).joinToString(", ")}, which nothing it depends on declares" } ?: "")
   }
   val more = (missing.size - 3).coerceAtLeast(0)
-  return "this module's klib closure is incomplete, so konanc cannot cache it ($shown" +
-    (if (more > 0) ", +$more more" else "") +
-    "). That is expected outside the app module: HotSwan's iOS runtime scopes its dependencies " +
+  val incomplete = "this module's klib closure is incomplete, so konanc cannot cache it ($shown" +
+    (if (more > 0) ", +$more more" else "") + ")."
+  val fallback = " Edits here take the full reload instead; the ordinary build is unaffected."
+  if (linksFramework) {
+    return "$incomplete This module links the iOS framework, so the reload delta tier needs every library those " +
+      "klibs use among its own dependencies: HotSwan's iOS runtime scopes its dependencies `compileOnly` so " +
+      "applying the plugin never moves a version you chose. Add the library that provides " +
+      (if (unprovidedPackages.isEmpty()) "each missing one" else "those packages") +
+      " to this module's iOS dependencies to turn the tier on." + fallback
+  }
+  return "$incomplete That is expected outside the app module: HotSwan's iOS runtime scopes its dependencies " +
     "`compileOnly` so applying the plugin never moves your Compose version, so only a module that " +
-    "already depends on them resolves a full closure. Edits here take the full reload instead; the " +
-    "ordinary build is unaffected."
+    "already depends on them resolves a full closure." + fallback
 }
 
 /**

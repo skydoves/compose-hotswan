@@ -7103,7 +7103,7 @@ internal fun shouldEchoGradleLine(line: String): Boolean =
  *
  * Matched on the emitter's prefix plus the backtick that opens the FQN, so nothing else the compiler
  * plugin prints is affected: the per-module roll-up (`[HotSwan v2] reloadable adapters: …`), every
- * `STRONG_WARNING`, the `value-adapter group balance check failed for …` diagnostic, and the user's own
+ * other HotSwan warning, the `value-adapter group balance check failed for …` diagnostic, and the user's own
  * `e:` lines (appended by [selectGradleLinesForToolWindow], never routed through here).
  */
 internal fun isCompilerAdapterChatter(line: String): Boolean =
@@ -9090,13 +9090,11 @@ internal fun parseReloadOutcome(
       if (signals.withheld.isNotEmpty()) {
         add("⚠ the pusher WITHHELD class(es) it meant to send: " + signals.withheld.joinToString(" | "))
       }
-      // The composition threw while re-composing: a statement about the screen rather than the payload.
+      // A statement about the screen rather than the payload. Each line says its own cause (the composition threw,
+      // HotSwan's invalidation threw, or the process held no composition, #101), so the prefix names none.
       // The unproven `render-unconfirmed` shape has no head and lands here empty.
       if (signals.notRendered.isNotEmpty()) {
-        add(
-          "⚠ the app's composition THREW while re-composing this reload, so your edit is NOT on " +
-            "screen: " + signals.notRendered.joinToString(" | "),
-        )
+        add("⚠ your edit is NOT on screen: " + signals.notRendered.joinToString(" | "))
       }
     }
     val notes = if (partialNotes.isEmpty()) "" else " — partial: ${partialNotes.joinToString(" | ")}"

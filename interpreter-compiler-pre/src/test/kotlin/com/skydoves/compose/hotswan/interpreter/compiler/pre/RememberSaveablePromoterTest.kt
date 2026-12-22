@@ -562,11 +562,12 @@ class RememberSaveablePromoterTest {
    */
   @Test
   fun promoteOn_everyRefusedPlainRemember_isReportedWithFileLineScopeAndType() {
-    val result = PreInProcessCompiler.compile(freshWorkDir("refusal-report"), snippet, promote = true)
+    // Under `allWarningsAsErrors`: the report is a warning the user sees, never one that fails their build (#93).
+    val result = PreInProcessCompiler.compile(freshWorkDir("refusal-report"), snippet, promote = true, allWarningsAsErrors = true)
     assertTrue("compile failed: ${result.messages}", result.success)
 
     val warning = result.messages.singleOrNull {
-      it.startsWith("WARNING: [HotSwan v2]") && "cannot persist" in it
+      it.startsWith("FIXED_WARNING: [HotSwan v2]") && "cannot persist" in it
     } ?: throw AssertionError(
       "expected exactly ONE aggregate warning naming the value-shaped refusals, saw: ${result.messages}",
     )
@@ -592,7 +593,7 @@ class RememberSaveablePromoterTest {
     val result = PreInProcessCompiler.compile(freshWorkDir("refusal-severity"), snippet, promote = true)
     assertTrue("compile failed: ${result.messages}", result.success)
 
-    val warning = result.messages.single { it.startsWith("WARNING: [HotSwan v2]") && "cannot persist" in it }
+    val warning = result.messages.single { it.startsWith("FIXED_WARNING: [HotSwan v2]") && "cannot persist" in it }
     for (fn in quietRefusals) {
       assertFalse("`$fn` is an infrastructure handle and must NOT warn, got: $warning", fn in warning)
     }

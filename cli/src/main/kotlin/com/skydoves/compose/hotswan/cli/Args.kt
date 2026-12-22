@@ -26,13 +26,24 @@ internal class Args private constructor(
   val positionals: List<String>,
   private val values: Map<String, String>,
   private val flags: Set<String>,
+  private val repeated: Map<String, List<String>> = emptyMap(),
 ) {
   /** Every option name the user passed, to reject typos with [requireKnown]. */
-  val passedOptions: Set<String> get() = values.keys + flags
+  val passedOptions: Set<String> get() = values.keys + flags + repeated.keys
 
   fun value(name: String): String? = values[name]
 
-  fun has(name: String): Boolean = name in flags || name in values
+  /** Every value of a [REPEATED_OPTIONS] option, in the order given. */
+  fun values(name: String): List<String> = repeated[name].orEmpty()
+
+  /**
+   * The `--gradle-arg` options again, for a command that starts another one in process (`watch`, `mcp`, the
+   * relaunch of `reload --restart`): without them that command reads the project and builds without the user's
+   * property (#98).
+   */
+  fun gradleArgOptions(): List<String> = values("gradle-arg").map { "--gradle-arg=$it" }
+
+  fun has(name: String): Boolean = name in flags || name in values || name in repeated
 
   fun int(name: String): Int? = values[name]?.let {
     it.toIntOrNull() ?: throw UsageException("--$name expects a whole number, got '$it'")
@@ -66,7 +77,13 @@ internal class Args private constructor(
       "plugin-version", "activity",
     )
 
-    val GLOBAL_OPTIONS: Set<String> = setOf("project", "device", "app", "json", "verbose", "no-color", "help", "quiet", "version")
+    /**
+     * Options that take a value and may repeat. `--gradle-arg` takes a value that starts with `-` (`-Plts.hotswan=true`);
+     * one that starts with `--` is written `--gradle-arg=--offline`, as for every value option.
+     */
+    val REPEATED_OPTIONS: Set<String> = setOf("gradle-arg")
+
+    val GLOBAL_OPTIONS: Set<String> = setOf("project", "device", "app", "json", "verbose", "no-color", "help", "quiet", "version", "gradle-arg")
 
     private val SHORT = mapOf(
       "s" to "device",
@@ -81,6 +98,7 @@ internal class Args private constructor(
       val positionals = ArrayList<String>()
       val values = LinkedHashMap<String, String>()
       val flags = LinkedHashSet<String>()
+      val repeated = LinkedHashMap<String, MutableList<String>>()
       var i = 0
       var optionsEnded = false
       while (i < tokens.size) {
@@ -95,6 +113,16 @@ internal class Args private constructor(
             val inline = if ('=' in body) body.substringAfter('=') else null
             when {
               name.isEmpty() -> throw UsageException("empty option '$token'")
+              name in REPEATED_OPTIONS -> {
+                val value = inline ?: tokens.getOrNull(i + 1)?.takeUnless { it.startsWith("--") }?.also { i++ }
+                  ?: throw UsageException(
+                    tokens.getOrNull(i + 1)?.takeIf { it.startsWith("--") }
+                      ?.let { "--$name takes $it as its value only as --$name=$it" }
+                      ?: "--$name needs a value",
+                  )
+                if (value.isBlank()) throw UsageException("--$name needs a value")
+                repeated.getOrPut(name) { ArrayList() } += value
+              }
               name in VALUE_OPTIONS -> {
                 // The next token is not taken as the value when it is itself an option (`--timeout --json`);
                 // a value that starts with `--` can still be given as `--name=--value`.
@@ -109,7 +137,7 @@ internal class Args private constructor(
         }
         i++
       }
-      return Args(positionals, values, flags)
+      return Args(positionals, values, flags, repeated)
     }
 
     internal fun parseDurationMs(raw: String): Long? {

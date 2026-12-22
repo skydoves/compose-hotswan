@@ -80,6 +80,52 @@ public object HotSwanRoot {
     declineReported = false
   }
 
+  /** This process's [servesUiProcess] answer, decided once. */
+  @Volatile
+  private var uiProcessDecision: Boolean? = null
+
+  /** The app's UI processes as [servesUiProcess] read them, for the heartbeat; empty off a device. */
+  @Volatile
+  private var uiProcesses: List<String> = emptyList()
+
+  /** Test seams for [servesUiProcess]: the running process's name, the app's UI processes, and whether this is a device. */
+  internal var currentProcessName: () -> String? = { UiProcessGate.currentProcessName() }
+  internal var uiProcessesOf: (Application) -> List<String> = { UiProcessGate.uiProcesses(it) }
+  internal var processGateOnArt: Boolean = Interpreter.runsOnArt
+
+  /**
+   * Whether this process may start HotSwan: only a process hosting one of the app's Activities may ([UiProcessGate],
+   * #101). Decided once per process; a decline is logged once and tells the core to run compiled bodies
+   * here. Off a device (Robolectric, layoutlib) there is one process, so this always serves.
+   */
+  internal fun servesUiProcess(app: Application): Boolean {
+    uiProcessDecision?.let { return it }
+    synchronized(this) {
+      uiProcessDecision?.let { return it }
+      val reason = if (processGateOnArt) {
+        // Read with the switch off too: the heartbeat reports them, so a pusher can say when it reached another process.
+        uiProcesses = uiProcessesOf(app)
+        UiProcessGate.declineReason(currentProcessName(), uiProcesses, UiProcessGate.enabled())
+      } else {
+        null
+      }
+      if (reason != null) {
+        Interpreter.declineThisProcess(reason)
+        log(reason)
+      }
+      return (reason == null).also { uiProcessDecision = it }
+    }
+  }
+
+  /** Test seam: forgets [servesUiProcess]'s decision and restores its inputs. */
+  internal fun resetUiProcessDecisionForTest() {
+    uiProcessDecision = null
+    uiProcesses = emptyList()
+    currentProcessName = { UiProcessGate.currentProcessName() }
+    uiProcessesOf = { UiProcessGate.uiProcesses(it) }
+    processGateOnArt = Interpreter.runsOnArt
+  }
+
   // Baseline registration. A baseline class is parsed into the interpreter when the app first runs it
   // ([lazyRegisterBaseline], reached through `ClassTable.findInterpretedClass`). A parsed class holds about
   // [PARSED_CLASS_FACTOR] times its bytes for the process lifetime, so parsing every class at startup held a
@@ -273,24 +319,34 @@ public object HotSwanRoot {
         classTable = classTable,
         artBridge = artBridge,
       )
+      // The server and the port file belong to the app's UI processes alone (#101): another process
+      // answering the pusher would take every reload and report it applied over a screen it does not have.
+      val servesUi = servesUiProcess(app)
       // Process-singleton server with no `stop()` in production, so it must never arm process-global
       // Compose state it cannot release. A start failure is logged, never thrown.
-      try {
-        server = HotSwanV2Server(
-          dispatcher,
-          app.classLoader,
-          portFile = AndroidPortFilePersistence(app),
-          mainThread = AndroidMainThreadExecutor(),
-          inspectorSnapshot = { InspectorService.buildSnapshot(it) },
-          // Published on the heartbeat so a pusher that resolved the wrong port is refused instead of loading
-          // another app's bytecode. `packageName` is the installed applicationId, which Gradle compares against.
-          appIdentity = app.packageName.orEmpty(),
-        ).also { it.start() }
-      } catch (e: Exception) {
-        // Terminal for the process (`start()` already retries busy ports), so hot reload is gone while the
-        // app looks healthy. [ServerStartFailureAdvisory] explains the cause (often a missing `INTERNET`
-        // permission) and the fix; logged at ERROR with the stack trace.
-        HotLog.e(TAG, ServerStartFailureAdvisory.describe(e), e)
+      if (servesUi) {
+        try {
+          server = HotSwanV2Server(
+            dispatcher,
+            app.classLoader,
+            portFile = AndroidPortFilePersistence(app),
+            mainThread = AndroidMainThreadExecutor(),
+            inspectorSnapshot = { InspectorService.buildSnapshot(it) },
+            // Published on the heartbeat so a pusher that resolved the wrong port is refused instead of loading
+            // another app's bytecode. `packageName` is the installed applicationId, which Gradle compares against.
+            appIdentity = app.packageName.orEmpty(),
+            // Also on the heartbeat, so a pusher can tell when it reached a process with no Activity (the process
+            // gate turned off) and say so.
+            processName = currentProcessName().orEmpty(),
+            uiProcesses = uiProcesses,
+            processId = android.os.Process.myPid(),
+          ).also { it.start() }
+        } catch (e: Exception) {
+          // Terminal for the process (`start()` already retries busy ports), so hot reload is gone while the
+          // app looks healthy. [ServerStartFailureAdvisory] explains the cause (often a missing `INTERNET`
+          // permission) and the fix; logged at ERROR with the stack trace.
+          HotLog.e(TAG, ServerStartFailureAdvisory.describe(e), e)
+        }
       }
       // Release recorded `remember{}` values when an Activity is destroyed: they can capture the Activity
       // and are held by the process-lifetime dispatcher (see ActivityDestroyedCacheClear.kt). A failure is
@@ -306,8 +362,9 @@ public object HotSwanRoot {
           t,
         )
       }
-      // Publish for compiler-emitted `Interpreter.dispatch(...)` stub bodies (last writer wins).
-      Interpreter.active = dispatcher
+      // Publish for compiler-emitted `Interpreter.dispatch(...)` stub bodies (last writer wins). Never in a process
+      // the gate declined: its instrumented code runs as compiled, and only a direct caller (a fixture) uses this one.
+      if (servesUi) Interpreter.active = dispatcher
       dispatcher
     }
 
@@ -411,7 +468,9 @@ public fun ComponentActivity.setContentInterpreted(
  * `Interpreter.dispatch(...)` stub and dispatch-shimmed coroutine class in an instrumented app resolves.
  *
  * Runs from `HotSwanV2Initializer` (androidx.startup) and can also be called from `Application.onCreate()`.
- * It only registers classes and never runs rewritten code. Idempotent ([HotSwanRoot.baselineInstalled]).
+ * It only registers classes and never runs rewritten code. Idempotent ([HotSwanRoot.baselineInstalled]). A no-op in
+ * a process that hosts none of the app's Activities ([HotSwanRoot.servesUiProcess]), so calling it from `onCreate`,
+ * which runs in every process, is safe.
  * Throws if the Compose runtime API is missing ([HotSwanRoot.assertBoundaryApiPresent]), so the app fails at
  * launch rather than mid-recomposition.
  */
@@ -423,6 +482,9 @@ public fun Application.installInterpreterBaseline() {
   if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
   // Idempotency guard; initializers run before `Application.onCreate`, and a redundant pass is harmless.
   if (HotSwanRoot.baselineInstalled) return
+  // Do nothing in a process that hosts none of the app's Activities (#101), such as a Service's `:worker`:
+  // its server would take the shared port file, and every reload with it. Its instrumented code runs as compiled.
+  if (!HotSwanRoot.servesUiProcess(this)) return
   // Do nothing in a local unit test under Robolectric (#88), whose merged assets hold the baseline: there
   // instrumented code runs as compiled, as without HotSwan.
   if (!HotSwanRoot.servesThisProcess(classLoader)) return

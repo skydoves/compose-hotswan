@@ -241,7 +241,7 @@ class IosPhase1PreGateExclusionsTest {
   // ── 4. A compiler-contract break must reach the IDE in prose, not as a bare code ─────────────────────
 
   /**
-   * The adapter explains `COMPOSER_HOLDER_UNRECOGNIZED` at length, as a `STRONG_WARNING`, i.e. a `w:`
+   * The adapter explains `COMPOSER_HOLDER_UNRECOGNIZED` at length, as a `FIXED_WARNING`, i.e. a `w:`
    * line, and [HotReloadService] passes `-q` on both reload invocations (one discarding output outright).
    * So none of that prose survives into an IDE-driven reload and the user is left with a bare code for a
    * total blackout. This asserts the pre-gate carries the explanation itself.

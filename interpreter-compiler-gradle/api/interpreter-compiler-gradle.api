@@ -163,6 +163,7 @@ public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/H
 	public abstract fun getCacheRoot ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getKlibFiles ()Lorg/gradle/api/file/ConfigurableFileCollection;
 	public abstract fun getKonanHome ()Lorg/gradle/api/file/DirectoryProperty;
+	public abstract fun getLinksFramework ()Lorg/gradle/api/provider/Property;
 	public abstract fun getStubFrameworkDir ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getTargetName ()Lorg/gradle/api/provider/Property;
 	public abstract fun getTopologyRegistry ()Lorg/gradle/api/file/DirectoryProperty;
@@ -477,7 +478,9 @@ public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/R
 public abstract class com/skydoves/compose/hotswan/interpreter/compiler/gradle/SuspendLambdaShimRewriteTask : org/gradle/api/DefaultTask {
 	public fun <init> ()V
 	public abstract fun getCompileClasspath ()Lorg/gradle/api/file/ConfigurableFileCollection;
+	public abstract fun getExcludePatterns ()Lorg/gradle/api/provider/ListProperty;
 	public abstract fun getKeepCompiledBodies ()Lorg/gradle/api/provider/Property;
+	public abstract fun getLocalClassShimsEnabled ()Lorg/gradle/api/provider/Property;
 	public abstract fun getOriginalsOutputDir ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getRewrittenOutputDir ()Lorg/gradle/api/file/DirectoryProperty;
 	public abstract fun getShimRewriteEnabled ()Lorg/gradle/api/provider/Property;

@@ -22,11 +22,8 @@ import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Optional
-import org.gradle.api.tasks.PathSensitive
-import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
@@ -37,20 +34,25 @@ import java.io.File
  * points at a build directory, and signs nested code before the bundle.
  *
  * The other half, driving `konanc` from the Gradle-resolved klib closure, is [HotSwanIosDynamicCacheTask] and
- * [HotSwanIosDynamicFrameworkTask], whose outputs are this task's inputs. All three are registered together when the
+ * [HotSwanIosDynamicFrameworkTask], whose results this task packages. All three are registered together when the
  * dynamic-cache topology is on (`hotswanIosDynamicCache`, on by default).
  */
 @DisableCachingByDefault(because = "Rewrites and re-signs the built .app bundle in place; the bundle is not a declared output")
 public abstract class HotSwanIosDynamicCachePackageTask : DefaultTask() {
 
-  /** Root of the three-directory layout: `deps/`, `app/`, `reload/`. */
-  @get:InputDirectory
-  @get:PathSensitive(PathSensitivity.ABSOLUTE)
+  /**
+   * Root of the three-directory layout: `deps/`, `app/`, `reload/`. Absent when the cache build degraded.
+   *
+   * `@Internal`, as is [frameworkDirectory], because both may legitimately be missing and [packageBundle] answers that
+   * itself. As an `@InputDirectory`, a missing root failed Gradle's validation before the action ran, so a closure
+   * konanc cannot cache failed the Xcode build this task finalizes instead of turning the tier off (#94).
+   * The task declares no outputs and runs on every build, so a fingerprint of either directory would buy nothing.
+   */
+  @get:Internal
   public abstract val cacheRoot: DirectoryProperty
 
-  /** The dynamic `<name>.framework` produced against `app/` + `deps/`. */
-  @get:InputDirectory
-  @get:PathSensitive(PathSensitivity.ABSOLUTE)
+  /** The dynamic `<name>.framework` produced against `app/` + `deps/`; absent until the framework is linked. */
+  @get:Internal
   public abstract val frameworkDirectory: DirectoryProperty
 
   /** The built `<App>.app` to package into, modified in place. */
@@ -172,12 +174,24 @@ public abstract class HotSwanIosDynamicCachePackageTask : DefaultTask() {
     val caches = IosDynamicFrameworkPackaging.cacheDylibsOf(layout)
     val stubs = IosDynamicFrameworkPackaging.stubBinariesOf(stubFrameworkDir.orNull?.asFile)
     val dylibs = caches + stubs
-    if (caches.isEmpty()) {
-      // Reached when the cache build degraded (see HotSwanIosDynamicCacheTask); throwing here would undo that degrade.
-      return tierOff(
-        "no dynamic cache dylibs under ${layout.deps.path} or ${layout.app.path} — the closure was not " +
-          "built, so there is nothing to package",
-      )
+    // Each gap is a tier-off for a build that reached this step as a finalizer, since failing there would fail the
+    // Xcode build over a tier the user never asked for, and a failure naming it for a build that asked by name.
+    val gap = when {
+      // Reached when the cache build degraded (see HotSwanIosDynamicCacheTask), which leaves no cache root at all.
+      caches.isEmpty() ->
+        "no dynamic cache dylibs under ${layout.deps.path} or ${layout.app.path}: the closure was not built (the " +
+          "cache task said why above), so there is nothing to package"
+      !framework.isDirectory -> "${framework.path} does not exist: the framework was not linked in this build"
+      else -> null
+    }
+    if (gap != null) {
+      if (requestedByName.getOrElse(false)) {
+        throw GradleException(
+          "HotSwan iOS: cannot package the dynamic cache closure — $gap. Build the app from Xcode, or run the " +
+            "framework's link and `hotswanIosDynamicCache` tasks first.",
+        )
+      }
+      return tierOff(gap)
     }
     val debugDylib = appDebugDylib.orNull?.asFile
       ?: IosDynamicFrameworkPackaging.debugDylibOf(bundle)

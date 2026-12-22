@@ -55,6 +55,7 @@ internal class WatchCommand(private val s: Session, private val stdout: PrintStr
         }
       }
       listOf("no-verify", "restart", "no-color", "verbose", "quiet").forEach { k -> if (args.has(k)) add("--$k") }
+      addAll(args.gradleArgOptions())
       if (out.json) add("--json")
     }
     out.progress("Watching ${dirs.size} source folder(s) in ${root.name}; save a file to reload, Ctrl-C to stop.")

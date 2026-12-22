@@ -53,6 +53,10 @@ import org.objectweb.asm.tree.MethodInsnNode
  *    `:interpreter-fixtures:suspend-coverage` shapes are checked against an exact spill set
  *    ([EXPECTED_SPILL_SETS]); other classes get only the generic convention check.
  *
+ * Every other class in the directory is an anonymous or local class shim (#95), counted on its own line
+ * (`local:`): each of its methods besides constructors, the static initializer, bridges and the twins must be a guarded
+ * stub of the same shape, since that rewrite never writes a bare one.
+ *
  * The report file is always written ("OK" when clean) so the task has an output and can be up to date.
  */
 @DisableCachingByDefault(because = "Verification gate whose only output is a report over local bytecode; not made cacheable yet")
@@ -75,6 +79,7 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
     val dir = rewrittenInputDir.get().asFile
     val findings = mutableListOf<String>()
     var checked = 0
+    var localChecked = 0
     var failures = 0
     // Classes whose every rewritten method keeps its compiled body, and those with none that does.
     var guardedClasses = 0
@@ -84,8 +89,12 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
         val bytes = f.readBytes()
         val cn = ClassNode()
         ClassReader(bytes).accept(cn, 0)
-        // The rewrite task only writes coroutine-impl subclasses; skip anything else defensively.
-        if (cn.superName !in ClassFileAsmUtils.COROUTINE_IMPL_PARENTS_INTERNAL) return@forEach
+        // Anything else the rewrite writes is an anonymous or local class (#95), checked on its own count.
+        if (cn.superName !in ClassFileAsmUtils.COROUTINE_IMPL_PARENTS_INTERNAL) {
+          localChecked += 1
+          failures += verifyLocalClass(cn, findings)
+          return@forEach
+        }
         checked += 1
         // The state machine plus every create/invoke override and bridge that the rewrite targets
         // (`ClassFileAsmUtils.coroutineRewriteTargets`); names and descriptors are unchanged by the rewrite.
@@ -100,43 +109,10 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
         }
         var guardedMethods = 0
         for (mn in toCheck) {
-          val nameAndDesc = mn.name + mn.desc
-          // Check the exact shim shape, not just that a dispatch call exists: `LDC <cn.name>`, then
-          // `LDC "<name+desc>"`, and exactly one `INVOKESTATIC Interpreter.dispatch`.
-          val realInsns = mn.instructions.toArray().filterNot {
-            it is org.objectweb.asm.tree.LabelNode ||
-              it is org.objectweb.asm.tree.LineNumberNode ||
-              it is org.objectweb.asm.tree.FrameNode
-          }
-          // A guarded shim: `LDC <cn.name>; INVOKESTATIC dispatchReady; IFEQ <compiled>`, then the dispatch body.
-          val guardCall = realInsns.getOrNull(1) as? MethodInsnNode
-          val guarded = guardCall?.owner == ClassFileAsmUtils.INTERPRETER_OWNER && guardCall.name == "dispatchReady"
-          val dispatchBody = if (guarded) realInsns.drop(3) else realInsns
-          val ldc0 = dispatchBody.getOrNull(0) as? LdcInsnNode
-          val ldc1 = dispatchBody.getOrNull(1) as? LdcInsnNode
-          val dispatchCalls = realInsns.count { insn ->
-            insn is MethodInsnNode && insn.owner == ClassFileAsmUtils.INTERPRETER_OWNER && insn.name == "dispatch"
-          }
-          val twinName = mn.name + ClassFileAsmUtils.COMPILED_FALLBACK_SUFFIX
-          val guardOk = !guarded || (
-            (realInsns[0] as? LdcInsnNode)?.cst == cn.name &&
-              (realInsns.getOrNull(2) as? JumpInsnNode)?.let { keptBodyCallAt(it, cn.name, mn, twinName) } == true &&
-              // The kept body runs only through that call, the shim's one call into its own class.
-              realInsns.count { it is MethodInsnNode && it.owner == cn.name } == 1 &&
-              cn.methods.any {
-                it.name == twinName && it.desc == mn.desc && (it.access and org.objectweb.asm.Opcodes.ACC_PRIVATE) != 0
-              }
-            )
-          if (guarded) guardedMethods += 1
-          val ok = ldc0?.cst == cn.name && ldc1?.cst == nameAndDesc && dispatchCalls == 1 && guardOk
-          if (ok) {
-            findings += "  OK   ${cn.name}.$nameAndDesc → Interpreter.dispatch" +
-              (if (guarded) " behind dispatchReady, compiled body in $twinName" else "") + " (shape verified)"
-          } else {
-            findings += "  FAIL ${cn.name}.$nameAndDesc rewrite shape mismatch " +
-              "(guarded=$guarded, guardOk=$guardOk, ldc0=${ldc0?.cst}, ldc1=${ldc1?.cst}, dispatchCalls=$dispatchCalls)"
-            failures += 1
-          }
+          val shape = shimShape(cn, mn)
+          if (shape.guarded) guardedMethods += 1
+          findings += shape.finding
+          if (!shape.ok) failures += 1
         }
         when (guardedMethods) {
           toCheck.size -> guardedClasses += 1
@@ -193,9 +169,11 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
       appendLine("# HotSwan v2 (d) — coroutine-impl shim rewrite-parity report")
       appendLine("checked: $checked")
       appendLine("guarded: $guardedClasses")
+      appendLine("local: $localChecked")
       appendLine("failures: $failures")
       findings.forEach { appendLine(it) }
       if (checked == 0) appendLine("# (no coroutine-impl subclasses found — kill switch off, or no suspend lambdas in this module)")
+      if (localChecked == 0) appendLine("# (no anonymous or local class shims — -Photswan.localClassShims=false, or none outside rewritten functions)")
     }
     report.get().asFile.apply {
       parentFile.mkdirs()
@@ -203,14 +181,84 @@ public abstract class VerifySuspendShimRewriteTask : DefaultTask() {
     }
     if (failures > 0) {
       throw GradleException(
-        "$failures coroutine-impl subclass(es) were not correctly rewritten to dispatch " +
-          "through Interpreter.dispatch. See ${report.get().asFile}.",
+        "$failures coroutine-impl subclass(es) or anonymous/local class(es) were not correctly rewritten to " +
+          "dispatch through Interpreter.dispatch. See ${report.get().asFile}.",
       )
     }
     logger.lifecycle(
       "[HotSwan v2] $checked coroutine-impl subclass(es) verified rewritten to dispatch, " +
-        "$guardedClasses keep their compiled body behind the dispatch guard.",
+        "$guardedClasses keep their compiled body behind the dispatch guard; $localChecked anonymous or local " +
+        "class(es) verified dispatching behind the guard.",
     )
+  }
+
+  /** One rewritten method's verdict: [ok] when it has the exact shim shape, [guarded] when it keeps a compiled body. */
+  private class ShimShape(val ok: Boolean, val guarded: Boolean, val finding: String)
+
+  /**
+   * The exact shim shape, not just that a dispatch call exists: `LDC <cn.name>`, then `LDC "<name+desc>"`, and exactly
+   * one `INVOKESTATIC Interpreter.dispatch`; a guarded shim starts with `LDC <cn.name>; INVOKESTATIC dispatchReady;
+   * IFEQ <compiled>`, whose target only calls the private twin.
+   */
+  private fun shimShape(cn: ClassNode, mn: org.objectweb.asm.tree.MethodNode): ShimShape {
+    val nameAndDesc = mn.name + mn.desc
+    val realInsns = mn.instructions.toArray().filterNot {
+      it is org.objectweb.asm.tree.LabelNode ||
+        it is org.objectweb.asm.tree.LineNumberNode ||
+        it is org.objectweb.asm.tree.FrameNode
+    }
+    val guardCall = realInsns.getOrNull(1) as? MethodInsnNode
+    val guarded = guardCall?.owner == ClassFileAsmUtils.INTERPRETER_OWNER && guardCall.name == "dispatchReady"
+    val dispatchBody = if (guarded) realInsns.drop(3) else realInsns
+    val ldc0 = dispatchBody.getOrNull(0) as? LdcInsnNode
+    val ldc1 = dispatchBody.getOrNull(1) as? LdcInsnNode
+    val dispatchCalls = realInsns.count { insn ->
+      insn is MethodInsnNode && insn.owner == ClassFileAsmUtils.INTERPRETER_OWNER && insn.name == "dispatch"
+    }
+    val twinName = mn.name + ClassFileAsmUtils.COMPILED_FALLBACK_SUFFIX
+    val guardOk = !guarded || (
+      (realInsns[0] as? LdcInsnNode)?.cst == cn.name &&
+        (realInsns.getOrNull(2) as? JumpInsnNode)?.let { keptBodyCallAt(it, cn.name, mn, twinName) } == true &&
+        // The kept body runs only through that call, the shim's one call into its own class.
+        realInsns.count { it is MethodInsnNode && it.owner == cn.name } == 1 &&
+        cn.methods.any {
+          it.name == twinName && it.desc == mn.desc && (it.access and org.objectweb.asm.Opcodes.ACC_PRIVATE) != 0
+        }
+      )
+    val ok = ldc0?.cst == cn.name && ldc1?.cst == nameAndDesc && dispatchCalls == 1 && guardOk
+    val finding = if (ok) {
+      "  OK   ${cn.name}.$nameAndDesc → Interpreter.dispatch" +
+        (if (guarded) " behind dispatchReady, compiled body in $twinName" else "") + " (shape verified)"
+    } else {
+      "  FAIL ${cn.name}.$nameAndDesc rewrite shape mismatch " +
+        "(guarded=$guarded, guardOk=$guardOk, ldc0=${ldc0?.cst}, ldc1=${ldc1?.cst}, dispatchCalls=$dispatchCalls)"
+    }
+    return ShimShape(ok, guarded, finding)
+  }
+
+  /**
+   * An anonymous or local class shim ([SuspendLambdaShimRewriteTask.localClassShimsEnabled]): every method it carries
+   * besides constructors, the static initializer, bridges and the twins is a guarded stub, since the rewrite never
+   * writes a bare one. Returns how many failures it recorded in [findings].
+   */
+  private fun verifyLocalClass(cn: ClassNode, findings: MutableList<String>): Int {
+    val stubs = cn.methods.filter(ClassFileAsmUtils::isLocalClassRewriteTarget)
+    if (stubs.isEmpty()) {
+      findings += "  FAIL ${cn.name}: an anonymous or local class shim with no rewritten method"
+      return 1
+    }
+    var failures = 0
+    for (mn in stubs) {
+      val shape = shimShape(cn, mn)
+      if (shape.ok && !shape.guarded) {
+        findings += "  FAIL ${cn.name}.${mn.name}${mn.desc}: a local class stub without its compiled body"
+        failures += 1
+      } else {
+        findings += shape.finding
+        if (!shape.ok) failures += 1
+      }
+    }
+    return failures
   }
 
   /**

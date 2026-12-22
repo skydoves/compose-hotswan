@@ -41,8 +41,9 @@ import org.gradle.api.tasks.TaskAction
  *    `manifest.txt` (skipped here).
  *  - [interpCoroutineDir] = `build/hotswan-v2/interp-coroutine/<variant>/`:
  *    [SuspendLambdaShimRewriteTask]'s `originalsOutputDir`, the original coroutine-impl subclass bytes
- *    (`Foo$method$1 extends SuspendLambda`) whose APK copies [HotswanClassTransformTask] replaced with
- *    dispatch shims; the runtime needs the originals to interpret them.
+ *    (`Foo$method$1 extends SuspendLambda`), and those of the anonymous and local classes it gave a dispatch entry,
+ *    whose APK copies [HotswanClassTransformTask] replaced with dispatch shims; the runtime needs the originals to
+ *    interpret them.
  *
  * Every `.class` is flattened into [outputDir]`/hotswan-v2/classes/<dotted-fqn>.bytes`
  * (`com/skydoves/Foo.class` becomes `com.skydoves.Foo.bytes`). FQN-derived names are globally unique, so the

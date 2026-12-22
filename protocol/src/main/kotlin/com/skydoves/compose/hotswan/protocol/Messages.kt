@@ -98,6 +98,20 @@ public object Messages {
      * a runtime that omits it was built with an older HotSwan than any pusher that reads it.
      */
     val hotswanVersion: String = "",
+    /**
+     * The name of the process that answered (Android: `pkg` or `pkg:worker`), or `""` when the runtime does not
+     * report one (an older runtime, the desktop shell).
+     *
+     * Every process of an app shares `<filesDir>/hotswan_v2_port`, so a port the right app answers can still be a
+     * process with no screen (#101). A runtime starts its server only in one of [uiProcesses] unless
+     * that gate is switched off, so a [processName] outside them means the push would land where no edit can be
+     * seen. Both must be reported for that comparison to mean anything.
+     */
+    val processName: String = "",
+    /** The app's processes that host its Activities (Android: from the manifest); empty when not reported. */
+    val uiProcesses: List<String> = emptyList(),
+    /** The pid of the process that answered; `-1` when not reported. */
+    val pid: Int = -1,
   )
 
   /**
@@ -422,6 +436,17 @@ public object Messages {
        * ran the whole-tree pass.
        */
       val invalidation: String = "",
+      /**
+       * Pushed classes whose edited code nothing the app runs can reach: an anonymous or local class that the
+       * install-time DEX defines and that the build gave no dispatch entry, so compiled code keeps running its
+       * installed body (#95). The device installs none of them and does not record them as held, so the
+       * pusher sends them again and must report them as not hot reloadable, not as applied; a rebuild and reinstall
+       * applies them.
+       * Not in [refusedClasses], whose bytes the pusher stops re-sending.
+       */
+      val notReloadableClasses: List<String> = emptyList(),
+      /** The subset of [notReloadableClasses] this process already reported at the same bytes: an earlier edit. */
+      val notReloadableSeenClasses: List<String> = emptyList(),
     ) : InterpreterReloadResponse()
 
     /**
@@ -516,6 +541,14 @@ public object Messages {
      * CI, a dropped socket) must not swallow the warning, so it repeats on every reload until a restart.
      */
     val restartReason: String = "",
+    /**
+     * How many compositions this process's running Recomposers held when the settle ended; `-1` when not read
+     * (an older runtime, or the Recomposers could not be read).
+     *
+     * `0` means the process has no Compose UI to re-compose, so the reload cannot be on screen however cleanly it
+     * settled: a process with no Activity open, or one other than the app's UI process (#101).
+     */
+    val compositions: Int = -1,
   )
 
   /**

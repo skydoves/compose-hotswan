@@ -16,6 +16,7 @@
 package com.skydoves.compose.hotswan.cli
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -108,6 +109,33 @@ internal class Workspace(val root: File) {
   }
 
   fun config(key: String): String? = readObject("config.json")[key]?.jsonPrimitive?.contentOrNull
+
+  /**
+   * A list in `config.json`: a JSON array of strings, or a single string as a one-element list. Read strictly: the user
+   * wrote it by hand to change what every build does, so a file that does not parse or an entry that is not a string
+   * fails naming the file, instead of silently building without it (#98).
+   */
+  fun configList(key: String): List<String> {
+    val file = File(cliDir, "config.json")
+    if (!file.isFile) return emptyList()
+    val text = runCatching { file.readText() }.getOrElse { return emptyList() }
+    if (text.isBlank()) return emptyList()
+    fun bad(why: String): Nothing = throw CliFailure(
+      ExitCode.USAGE,
+      "${file.path}: $why",
+      "Write \"$key\" as a JSON array of strings, for example \"$key\": [\"-Pmy.property=true\"].",
+    )
+    val root = runCatching { JSON.parseToJsonElement(text) }.getOrElse { bad("not valid JSON (${it.message?.lineSequence()?.firstOrNull()})") }
+    val obj = root as? JsonObject ?: bad("expected a JSON object")
+    return when (val e = obj[key]) {
+      null -> emptyList()
+      is JsonArray -> e.mapIndexed { i, item ->
+        (item as? JsonPrimitive)?.takeIf { it.isString }?.content ?: bad("\"$key\"[$i] is not a string: $item")
+      }
+      is JsonPrimitive -> if (e.isString) listOf(e.content) else bad("\"$key\" is not a list of strings: $e")
+      else -> bad("\"$key\" is not a list of strings")
+    }
+  }
 
   fun setConfig(key: String, value: String?) = update("config.json") { map ->
     if (value == null) map.remove(key) else map[key] = JsonPrimitive(value)

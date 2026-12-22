@@ -63,6 +63,7 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
                 add(it)
               }
             }
+            addAll(sub.gradleArgOptions())
           }
           McpCommand(cwd, stdout, common, target = sub.value("target")).run()
         }
@@ -149,6 +150,9 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
       |
       |Options for every command: --json (one JSON object on stdout) · --device <serial> · --project <dir>
       |                           --verbose · --quiet · --no-color
+      |                           --gradle-arg <arg> (repeatable; passed to every Gradle build, the project read
+      |                           included; a value starting with -- is written --gradle-arg=--offline; or list them
+      |                           as "gradleArgs" in .hotswan/cli/config.json)
       |Where they apply: --app <applicationId> (the Android app) · --target android|desktop|ios
       |                  --refresh (re-read the Gradle build after changing build logic)
       |

@@ -1374,6 +1374,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         return@configureEach
       }
       boundDebugFrameworkName = framework.name
+      // This module links the framework, so a gap in its closure is the user's to close, not a leaf module's normal state.
+      cacheTask.configure { it.linksFramework.set(true) }
       // Captured as plain values: a Provider lambda closing over `framework` or `project` cannot be
       // stored in the configuration cache.
       val exportConfiguration = project.configurations.findByName(framework.exportConfigurationName)
@@ -1403,6 +1405,7 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         task.stubFrameworkDir.set(stubDir)
         task.backendThreads.set(IOS_DYNAMIC_CACHE_BACKEND_THREADS)
         task.outputFramework.set(frameworkDir)
+        task.linksFramework.set(true)
         if (exportConfiguration != null) task.exportedKlibs.from(exportConfiguration)
       }
       // Xcode's build phase calls `embedAndSignAppleFrameworkForXcode`, which reaches this target's framework
@@ -1816,10 +1819,9 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
       // here, keeps every target of this module on one coordinate. See [iosRuntimeVersionFor].
       val kotlinVersion = project.getKotlinPluginVersion()
       val runtimeVersion = iosRuntimeVersionFor(kotlinVersion, VERSION)
-      // Likewise for Compose: once per module, from a constant in CMP's own plugin, so no configuration is
-      // resolved. See [iosComposeSupportNote] for the supported range.
-      iosComposeSupportNote(iosConsumerComposeVersion(javaClass.classLoader))
-        ?.let { project.logger.warn(it) }
+      // Likewise for Compose, from a constant in CMP's own plugin, so no configuration is resolved. Logged below,
+      // for the first iOS target this wires. See [iosComposeSupportNote] for the supported range.
+      val composeVersion = iosConsumerComposeVersion(javaClass.classLoader)
       targets.configureEach { target ->
         if (target.platformType != KotlinPlatformType.native) return@configureEach
         if (!target.name.lowercase().startsWith(IOS_TARGET_NAME_PREFIX)) return@configureEach
@@ -1838,6 +1840,7 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         }
         val iosCoords = "$ARTIFACT_GROUP_ID:$ARTIFACT_ID_INTERPRETER_RUNTIME_IOS:$runtimeVersion"
         val nativeTarget = target as? KotlinNativeTarget ?: return@configureEach
+        warnIosComposeSupportOnce(project, composeVersion)
         // The `api` half, on this target's `main` compilation so it never reaches a sibling iOS target.
         nativeTarget.compilations.matching { it.name == KOTLIN_MAIN_COMPILATION_NAME }
           .configureEach { compilation ->
@@ -2445,7 +2448,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
     }
 
     // Rewrites coroutine-impl subclasses (`Foo$method$1 extends SuspendLambda`) so `invokeSuspend` dispatches
-    // through `Interpreter.dispatch`, and ships the originals to a side dir for the runtime ClassTable. Gated by
+    // through `Interpreter.dispatch`, and the anonymous and local classes outside rewritten functions likewise
+    // (#95), and ships the originals to a side dir for the runtime ClassTable. Gated by
     // `dispatchRewriteEnabled`. Writes side dirs only; `HotswanClassTransformTask` (wired in
     // `AndroidVariantWiring`) puts the rewritten classes into the APK.
     val shimRewriteTaskName = "rewrite${variantSuffix}SuspendLambdaShims"
@@ -2466,6 +2470,17 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         task.keepCompiledBodies.convention(
           project.providers.gradleProperty("hotswan.keepCoroutineCompiledBodies").map { it.toBoolean() }.orElse(true),
         )
+        // Anonymous and local classes outside rewritten functions get a dispatch entry only on request
+        // (`-Photswan.localClassShims=true`, #95): an edit that changes the compiled code creating them
+        // (a mapped flow added above another renumbers them) would run another class's code on the objects that
+        // code made, and nothing detects that yet. Only the Android transform puts shims in an app, so a JVM
+        // compilation keeps them compiled and out of its baseline.
+        val putsShimsInTheApp = kotlinCompilation.target.platformType != KotlinPlatformType.jvm
+        task.localClassShimsEnabled.convention(
+          project.providers.gradleProperty("hotswan.localClassShims").map { it.toBoolean() }.orElse(false)
+            .map { it && putsShimsInTheApp },
+        )
+        task.excludePatterns.convention(extension.excludePatterns)
         // The classpath kotlinc compiles against, where the compiler plugin also looks for `dispatchReady`.
         task.compileClasspath.from(
           kotlinCompilation.compileTaskProvider.map { compile -> (compile as? KotlinCompileTool)?.libraries ?: emptyList<File>() },
@@ -2601,8 +2616,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
     }
 
     // Rewrite-parity gate: asserts every coroutine-impl subclass the shim rewrite produced has its
-    // `invokeSuspend(Object)Object` body dispatching through `Interpreter.dispatch`, and fails the build on any
-    // miss. Up to date when its inputs are unchanged; report at `build/hotswan-v2/coroutine-shim-report/<variant>/report.txt`.
+    // `invokeSuspend(Object)Object` body dispatching through `Interpreter.dispatch`, and every local-class shim its
+    // guarded stubs, and fails the build on any miss. Up to date when its inputs are unchanged; report at `build/hotswan-v2/coroutine-shim-report/<variant>/report.txt`.
     val verifyTaskName = "verify${variantSuffix}SuspendShimRewrite"
     val verifyTask = if (verifyTaskName in project.tasks.names) {
       project.tasks.named(verifyTaskName, VerifySuspendShimRewriteTask::class.java)
@@ -3761,6 +3776,22 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         else -> unknownComposeNote(version)
       }
     }
+
+    /**
+     * Logs [iosComposeSupportNote] for [version] once per build, from the first module that wires an iOS target, and
+     * returns whether this call logged it. The note is about the build's Compose, not a module's, and logged per module
+     * it printed once for every iOS module in an Android `installDebug` (#99). [BuildScope.claimOnce] is
+     * the build-wide state isolated projects allows; on a configuration-cache hit nothing is configured, so nothing is
+     * logged, as for every configuration-time warning.
+     */
+    internal fun warnIosComposeSupportOnce(project: Project, version: String?): Boolean {
+      val note = iosComposeSupportNote(version) ?: return false
+      if (!BuildScope.claimOnce(project, "$IOS_COMPOSE_NOTE_CLAIM:$version")) return false
+      project.logger.warn(note)
+      return true
+    }
+
+    private const val IOS_COMPOSE_NOTE_CLAIM: String = "iosComposeSupportNote"
 
     private fun unknownComposeNote(version: String): String =
       "hotswan: Compose Multiplatform $version is outside every version HotSwan has been run against " +

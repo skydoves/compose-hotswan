@@ -172,7 +172,8 @@ internal enum class ReceiptLegOutcome {
  *   reload gate it armed for that key). It is not a pixel check: `renderedClasses == acceptedClasses` means every
  *   installed body ran, not that every change is visible.
  * @property renderCaveat the message that makes this leg amber, or `null`: the iOS render verdict the prose channel
- *   prints under `hotswan-ios: render check`. A separate field because [reachedScreen] cannot carry it: "nothing
+ *   prints under `hotswan-ios: render check`, or on Android why a reload into a process with no composition is not on
+ *   screen ([noCompositionCaveat]). A separate field because [reachedScreen] cannot carry it: "nothing
  *   answered" and "nothing was on screen" are both `null` there, and only the first is amber.
  * @property stages where this leg's milliseconds went, in the `k=<long>` grammar of its stdout stage marker
  *   (`androidStageSegments`' output, the marker line without its head). `null` for a leg whose task does not time
@@ -290,6 +291,8 @@ internal fun receiptReachedScreen(
   settled: Boolean,
   caughtCount: Int,
   invalidationError: String,
+  compositions: Int = -1,
+  nonUiProcess: Boolean = false,
 ): Boolean? = when {
   // HotSwan's own invalidation threw: the classes were applied and the screen never recomposed.
   invalidationError.isNotBlank() -> false
@@ -297,7 +300,32 @@ internal fun receiptReachedScreen(
   !settled || caughtCount < 0 -> null
   // The app's composition threw while re-composing this reload.
   caughtCount > 0 -> false
+  // Nothing to re-compose (#101): a process hosting no Activity can never show this edit, while a UI
+  // process composes it next, so it is unknown, as `render-unconfirmed`. `-1` (an older runtime) keeps the verdict it
+  // had before the count existed.
+  compositions == 0 -> if (nonUiProcess) false else null
   else -> true
+}
+
+/**
+ * Why a reload into a process with no composition is not on screen (#101): the receipt's `renderCaveat`,
+ * and the text of `HotReloadMarkers.noComposition`. [process] is the answering process as `name (pid N)`, null when
+ * unreported; [uiProcesses] is non-empty only when the app proved [process] hosts none of its Activities.
+ */
+internal fun noCompositionCaveat(process: String?, uiProcesses: List<String>): String {
+  val where = process?.let { "`$it`" } ?: "the app process that took them"
+  if (uiProcesses.isNotEmpty()) {
+    return "the class(es) were applied in $where, which hosts none of the app's Activities (they run in " +
+      uiProcesses.joinToString { "`$it`" } + ") and holds no composition, so nothing re-composed and your edit is " +
+      "NOT on screen. That process started HotSwan because the app's process gate is off " +
+      "(`debug.hotswan.processGate`), and it took files/$HOTSWAN_PORT_FILE_NAME from the app's screen. Run " +
+      "`adb shell setprop debug.hotswan.processGate true`, restart the app, and save again."
+  }
+  // Not "the screen is in another process": the gate already keeps a process without Activities out. Worded for both
+  // legs that share this verdict, Android and the desktop JVM (#101 review): no platform's window words.
+  return "the class(es) were applied, but $where held no composition when the reload settled (no Compose UI was " +
+    "showing in it: none opened yet, one being recreated, or a screen not built with Compose), so nothing " +
+    "re-composed. The edit runs the next time that process composes it."
 }
 
 /**

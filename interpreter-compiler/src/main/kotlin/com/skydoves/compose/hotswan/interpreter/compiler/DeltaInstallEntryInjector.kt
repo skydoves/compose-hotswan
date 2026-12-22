@@ -156,7 +156,7 @@ internal class AdaptedBaseline(
  * A requested declaration is carried only if the adapter adapted it in this compile, its arity band
  * matches the runtime's (and [MAX_CONSULT_PARAMS] for value baselines; see [admissionRefusalOf]),
  * and the lambda survives re-parenting (no escaping value or `return`). Every refusal is a
- * `STRONG_WARNING` naming the declaration, and any refusal empties the whole entry: the host
+ * `FIXED_WARNING` naming the declaration, and any refusal empties the whole entry: the host
  * records the request, not what the image carries, so a partial image would pass its coverage check
  * while rendering stale. An empty entry references no `installNative`, so
  * `IosDynamicCacheDriver.requireEntryExport` refuses it before anything is pushed.
@@ -335,15 +335,15 @@ internal class DeltaInstallEntryInjector(
    * Reports how many of the requested declarations this image actually installs.
    *
    * Through the MessageCollector, not `System.out`: the Kotlin daemon swallows a compiler plugin's
-   * stdout. `STRONG_WARNING` whenever anything was refused, so a delta that will be refused at load
-   * is visible at default verbosity.
+   * stdout. `FIXED_WARNING` whenever anything was refused, so a delta that will be refused at load
+   * is visible at default verbosity, and `-Werror` cannot fail the compile over it (#93).
    */
   private fun reportSummary(carried: Int, refused: Int) {
     val summary = "reload delta install entry: $carried/${requestedSubjectKeys.size} declaration(s) " +
       "carried" + if (refused == 0) "" else " ($refused refused, see above)"
     runCatching {
       messageCollector.report(
-        if (refused == 0) CompilerMessageSeverity.INFO else CompilerMessageSeverity.STRONG_WARNING,
+        if (refused == 0) CompilerMessageSeverity.INFO else CompilerMessageSeverity.FIXED_WARNING,
         "[HotSwan v2] $summary",
       )
     }
@@ -1077,13 +1077,13 @@ internal class DeltaInstallEntryInjector(
     IrConstImpl.boolean(SYNTHETIC_OFFSET, SYNTHETIC_OFFSET, pluginContext.irBuiltIns.booleanType, v)
 
   /**
-   * A refusal is a `STRONG_WARNING`, never an error. A delta build that dies takes the whole reload
+   * A refusal is a `FIXED_WARNING`, never an error, and never one under `-Werror` (#93). A delta build that dies takes the whole reload
    * with it, while a delta that carries less than asked is refused at load, the fail-closed outcome
    * the runtime is written for.
    */
   private fun report(message: String) {
     runCatching {
-      messageCollector.report(CompilerMessageSeverity.STRONG_WARNING, "[HotSwan v2] $message")
+      messageCollector.report(CompilerMessageSeverity.FIXED_WARNING, "[HotSwan v2] $message")
     }
   }
 

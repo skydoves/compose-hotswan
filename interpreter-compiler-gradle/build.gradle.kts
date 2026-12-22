@@ -52,6 +52,9 @@ dependencies {
   implementation(libs.asm.commons)
 
   testImplementation("junit:junit:4.13.2")
+  // `LocalClassShimInterpreterTest` runs what the shim task writes on the real interpreter. Test-only, so the
+  // published plugin does not depend on the runtime.
+  testImplementation(project(":interpreter-runtime-core"))
 }
 
 // `HoistedLambdaBodyShapeTest` compiles a Compose file with the catalog Kotlin and with the newest Kotlin a consumer
@@ -85,6 +88,13 @@ val hoistedShapeComposeRuntime: Configuration by configurations.creating {
   isCanBeConsumed = false
   isCanBeResolved = true
 }
+// `LocalClassShimTest` compiles a `Flow.map { }` against the real kotlinx.coroutines, whose inline operators the
+// bytecode inliner copies into the classes the local-class shim rewrites (#95). Its stdlib is each line's.
+val hoistedShapeCoroutines: Configuration by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  isTransitive = false
+}
 
 dependencies {
   val catalog = libs.versions.kotlin.asProvider().get()
@@ -99,6 +109,7 @@ dependencies {
   hoistedShapeCatalogCompose("org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:$catalog")
   hoistedShapeCeilingCompose("org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:$ceiling")
   hoistedShapeComposeRuntime(libs.compose.runtime)
+  hoistedShapeCoroutines("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:${libs.versions.kotlinx.coroutines.get()}")
 }
 
 gradlePlugin {
@@ -169,6 +180,7 @@ tasks.named<Test>("test") {
     "catalogCompose" to hoistedShapeCatalogCompose,
     "ceilingCompose" to hoistedShapeCeilingCompose,
     "composeRuntime" to hoistedShapeComposeRuntime,
+    "coroutines" to hoistedShapeCoroutines,
   )
   hoistedShape.forEach { (name, files) -> inputs.files(files).withPropertyName("hoistedShape.$name") }
   val ceilingVersion = libs.versions.kotlin.consumer.ceiling.get()

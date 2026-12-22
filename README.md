@@ -100,6 +100,10 @@ hotswan run             # builds, installs and launches the app
 hotswan reload          # pushes the edit and compares the screen before and after
 ```
 
+If your build applies HotSwan only behind a Gradle property, pass it to every build the CLI starts with
+`--gradle-arg -Pyour.property=true`, or list it under `"gradleArgs"` in `.hotswan/cli/config.json`. Both come in
+the next release; the 2.4.2 CLI does not have them.
+
 - **A verdict for every save.** `hotswan reload` says whether the edit was applied and reached the screen,
   with before, after and diff screenshots. A compile error is printed as `file:line:column`, and any other
   failure writes an issue-ready `report.md`. Exit codes and `--json` make it scriptable.
@@ -213,7 +217,8 @@ Apply the plugin to the module that owns each app:
 
 If you hot reload only on Android or Desktop, set `iosEnabled = false` in the module you applied the
 plugin to: the iOS targets of every module HotSwan reaches then build as they do without HotSwan (see
-[Configuration](#configuration)).
+[Configuration](#configuration)). `iosEnabled` comes in the next release: 2.4.2 does not have it, so
+there the option does not compile and `-Photswan.iosEnabled=false` is ignored.
 
 See the [Kotlin Multiplatform guide](https://hotswan.dev/docs/kotlin-multiplatform) for a complete
 walkthrough.
@@ -230,7 +235,7 @@ hotSwanCompiler {
   literalPatching = true        // literal-only edits take the fast path
   instrumentObjects = true      // top-level `object` declarations reload
   desktopEnabled = true         // instrument Compose Desktop (JVM) compilations
-  iosEnabled = true             // false leaves the iOS targets as they are without HotSwan
+  iosEnabled = true             // next release: false leaves the iOS targets as they are without HotSwan
   iosPromoteRemember = true     // iOS: serializable `remember` survives a full reload
 
   exclude("com.example.legacy.*")
@@ -244,7 +249,7 @@ hotSwanCompiler {
 | `literalPatching` | `true` | Wrap literals so a literal-only edit is patched without compiling. Turning it off sends literal edits through the normal reload. |
 | `instrumentObjects` | `true` | Make top-level `object` declarations, such as `object HomeScreen : Screen()`, reloadable. |
 | `desktopEnabled` | `true` | Instrument the JVM target of a Compose Multiplatform project so a desktop window reloads. It is instrumented only in builds that run the app, such as **Run**, `run` or `jvmRun`; packaging and publishing compile it without HotSwan. |
-| `iosEnabled` | `true` | When `false`, the iOS targets build as they do without HotSwan: no HotSwan runtime in the framework, no compiler pass or reload task, nothing added to the Xcode build. Android and Desktop still reload, so a Kotlin Multiplatform library HotSwan reaches for its Android target keeps a plain iOS framework. |
+| `iosEnabled` | `true` | Coming in the next release; 2.4.2 does not have it. When `false`, the iOS targets build as they do without HotSwan: no HotSwan runtime in the framework, no compiler pass or reload task, nothing added to the Xcode build. Android and Desktop still reload, so a Kotlin Multiplatform library HotSwan reaches for its Android target keeps a plain iOS framework. |
 | `iosPromoteRemember` | `true` | On the iOS simulator, promote plain `remember` of serializable values to `rememberSaveable` so it survives a full reload. |
 | `iosBundleId` | unset | Fallback bundle id for the iOS simulator delivery task when it cannot be derived. Leave it unset unless HotSwan asks for it. |
 | `strictManifestLint` | `false` | Deprecated, and has no effect: the manifest check it configures is not run by any build. It will be removed in a future major version. |
@@ -284,9 +289,9 @@ Write the `hotSwanCompiler` block in the module you applied HotSwan to. Every Co
 reaches from there follows its `exclude(...)` patterns, `instrumentObjects` and `iosEnabled`, the
 options that decide which classes and targets are instrumented, also a module that applies HotSwan
 itself. In a module's own block, `exclude(...)` adds patterns, and `instrumentObjects` and `iosEnabled`
-override the inherited value. A module that gets HotSwan another way (its own build file, a convention
-plugin, the settings plugin) and that Gradle configures before yours cannot wait for your `iosEnabled`;
-it warns and names the `gradle.properties` line to use. The
+override the inherited value (`iosEnabled` from the next release). A module that gets HotSwan another way
+(its own build file, a convention plugin, the settings plugin) and that Gradle configures before yours
+cannot wait for your `iosEnabled`; it warns and names the `gradle.properties` line to use. The
 other options, `debugOnly` included, apply to the module that sets them; the boolean ones take the
 Gradle property above, which sets every module. With more than one app module, for example an Android
 app and the module that owns the iOS framework, the libraries follow the one Gradle configures first,
@@ -312,6 +317,7 @@ settings and a root `subprojects { }` block is not allowed, so put these options
 ```properties
 hotswan.excludePatterns=com.example.storage.**
 hotswan.instrumentObjects=false
+# Next release; 2.4.2 ignores it.
 hotswan.iosEnabled=false
 ```
 

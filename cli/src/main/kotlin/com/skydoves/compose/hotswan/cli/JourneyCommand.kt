@@ -332,6 +332,7 @@ internal class JourneyCommand(private val s: Session) {
         add("--app")
         add(it)
       }
+      addAll(s.args.gradleArgOptions())
     }
   }
 }

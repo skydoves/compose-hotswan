@@ -74,6 +74,7 @@ class DispatchReadyTest {
     savedCl = thread.contextClassLoader
     Interpreter.active = null
     Interpreter.resetCompiledBodiesOnlyForTest()
+    Interpreter.resetDeclinedProcessForTest()
     thread.contextClassLoader = MapClassLoader(emptyMap())
   }
 
@@ -82,6 +83,7 @@ class DispatchReadyTest {
     Interpreter.active = savedActive
     Interpreter.applicationPublished = savedApplicationPublished
     Interpreter.resetCompiledBodiesOnlyForTest()
+    Interpreter.resetDeclinedProcessForTest()
     // A self-bootstrap here also starts the desktop reload server; release its port for the next class.
     resetDesktopBootstrapForTest()
   }
@@ -316,6 +318,54 @@ class DispatchReadyTest {
       fail("once the Application is published, a device without a dispatcher must fail loudly")
     } catch (e: IllegalStateException) {
       assertTrue(e.message.orEmpty().contains("com/example/AppInit"))
+    }
+  }
+
+  // Issue #101: a `:worker` Service's instrumented code reached the self-bootstrap, which started a second reload
+  // server. The Android shell now declines every process but the UI one; on ART that must read as "run compiled", not
+  // as the broken install the throw above guards against.
+  @Test fun `on ART a process the shell declined answers false without a bootstrap, and runs compiled`() {
+    // The bootstrap is reached only past this seam, so counting its calls counts bootstrap attempts.
+    var reachedBootstrap = 0
+    Interpreter.applicationPublished = {
+      reachedBootstrap++
+      true
+    }
+    Interpreter.declineThisProcess("not the app's UI process")
+    repeat(2) { assertFalse(Interpreter.dispatchReadyOn("com/example/Worker", onArt = true)) }
+    assertEquals("a declined process answers without trying to bootstrap", 0, reachedBootstrap)
+    assertNull("a declined process publishes nothing", Interpreter.active)
+    val guarded = loadGuardedClass("com/example/WorkerGuarded").getDeclaredConstructor().newInstance()
+    assertEquals("its guarded method runs the compiled twin", "compiled", guarded.toString())
+  }
+
+  // The device order: the first dispatchReady bootstraps, the shell's self-bootstrap declines inside it, and the
+  // bootstrap then finds no dispatcher. Simulated by declining from the last seam before the bootstrap.
+  @Test fun `a decline made during the bootstrap answers false instead of the broken-install throw`() {
+    Interpreter.applicationPublished = {
+      Interpreter.declineThisProcess("not the app's UI process")
+      true
+    }
+    assertFalse(Interpreter.dispatchReadyOn("com/example/Worker", onArt = true))
+    Interpreter.resetDeclinedProcessForTest()
+    Interpreter.applicationPublished = { true }
+    try {
+      Interpreter.dispatchReadyOn("com/example/Worker", onArt = true)
+      fail("positive control: without the decline the same state is a broken install")
+    } catch (e: IllegalStateException) {
+      assertTrue(e.message.orEmpty().contains("com/example/Worker"))
+    }
+  }
+
+  @Test fun `a dispatch with no compiled body in a declined process names why`() {
+    Interpreter.declineThisProcess("REASON-101")
+    try {
+      Interpreter.dispatch("com/example/NoTwin", "answer()I", emptyArray())
+      fail("a declined process has no dispatcher to run it")
+    } catch (e: IllegalStateException) {
+      assertTrue(e.message, e.message.orEmpty().contains("REASON-101"))
+      assertTrue(e.message, e.message.orEmpty().contains("com/example/NoTwin"))
+      assertTrue(e.message, e.message.orEmpty().contains("keepCompiledBodies"))
     }
   }
 

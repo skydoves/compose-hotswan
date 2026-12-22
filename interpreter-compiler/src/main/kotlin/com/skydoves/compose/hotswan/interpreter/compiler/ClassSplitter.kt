@@ -162,6 +162,14 @@ internal class ClassSplitter(
   private val installedStubs = LinkedHashMap<IrSimpleFunction, Pair<IrBody, String>>()
 
   /**
+   * The rewritten functions that were `tailrec`, with the flag taken off them ([installStub]). A stub does not call
+   * itself, and Kotlin 2.5 checks `tailrec` in the backend after the IR plugins run (`JvmTailrecCheckerLowering`), so a
+   * stub that kept the flag got NO_TAIL_CALLS_FOUND, which `-Werror` turns into a failed build (#100). The
+   * flag moves to the compiled twin ([compiledTwinOf]) and goes back onto a function whose original body is restored.
+   */
+  private val tailrecStubs: MutableSet<IrSimpleFunction> = HashSet()
+
+  /**
    * Every user class the splitter could not safely sibling (a throw inside this extension, or IR the
    * backend would reject) is recorded here instead of failing the build. [InterpreterIrGenerationExtension]
    * drains it into `skipped-patterns.json` and one `INFO` line per skip. A skipped class is left
@@ -259,12 +267,7 @@ internal class ClassSplitter(
             recordEscapingLocalClassSkipIfEscaping(fileClassInternalName, fn)
             continue
           }
-          fn.body?.let { originalBodies.putIfAbsent(fn, it) }
-          fn.body = dispatchBuilder.buildDispatchBody(
-            fn = fn,
-            internalName = fileClassInternalName,
-            nameAndDesc = JvmDescriptors.jvmNameAndDescOf(fn),
-          ).also { installedStubs[fn] = it to fileClassInternalName }
+          installStub(fn, fileClassInternalName)
           rewrittenMethods += 1
         }
       }
@@ -328,12 +331,7 @@ internal class ClassSplitter(
                   )
                   continue
                 }
-                member.body?.let { originalBodies.putIfAbsent(member, it) }
-                member.body = dispatchBuilder.buildDispatchBody(
-                  fn = member,
-                  internalName = internalName,
-                  nameAndDesc = JvmDescriptors.jvmNameAndDescOf(member),
-                ).also { installedStubs[member] = it to internalName }
+                installStub(member, internalName)
                 rewrittenMethods += 1
               }
             }
@@ -350,6 +348,27 @@ internal class ClassSplitter(
       rewrittenMethods = rewrittenMethods,
       skippedMethods = skippedMethods,
     )
+  }
+
+  /** Stashes [fn]'s original body and replaces it with the dispatch stub. The one place a stub is installed. */
+  private fun installStub(fn: IrSimpleFunction, internalName: String) {
+    fn.body?.let { originalBodies.putIfAbsent(fn, it) }
+    fn.body = dispatchBuilder.buildDispatchBody(
+      fn = fn,
+      internalName = internalName,
+      nameAndDesc = JvmDescriptors.jvmNameAndDescOf(fn),
+    ).also { installedStubs[fn] = it to internalName }
+    if (fn.isTailrec) {
+      tailrecStubs += fn
+      fn.isTailrec = false
+    }
+  }
+
+  /** Undoes [installStub]: the original body, and `tailrec` with it, and drops the stash entry. */
+  private fun restoreOriginalBody(fn: IrSimpleFunction) {
+    val original = originalBodies.remove(fn) ?: return
+    fn.body = original
+    if (tailrecStubs.remove(fn)) fn.isTailrec = true
   }
 
   /**
@@ -426,7 +445,7 @@ internal class ClassSplitter(
       paramMap = paramMap,
     )
     twin.body = original.deepCopyWithSymbols(twin).ownAttributes(localClasses = true).transform(retargeter, null)
-    if (fn.isTailrec) {
+    if (fn in tailrecStubs) {
       // The body's self-calls name [fn], whose guard is not a tail call, so the backend would not loop and a deep
       // recursion would overflow where the twin runs. `tailrec` forbids `open`, so calling the twin directly
       // skips no virtual dispatch. A self-call may leave defaulted arguments out (`root(node.parent)`), which
@@ -1251,10 +1270,7 @@ internal class ClassSplitter(
    * so the later file-facade pass and the [EmitStats] accounting do not handle it twice.
    */
   private fun restoreOriginalBodies(userClass: IrClass) {
-    for (member in splittableFunctionsOf(userClass.declarations, userClass)) {
-      val original = originalBodies.remove(member) ?: continue
-      member.body = original
-    }
+    for (member in splittableFunctionsOf(userClass.declarations, userClass)) restoreOriginalBody(member)
   }
 
   /**
@@ -2171,10 +2187,7 @@ internal class ClassSplitter(
    * `<File>Kt_INTERP` sibling is dropped, so the facade keeps no orphan dispatch stub.
    */
   private fun restoreTopLevelBodies(fns: List<IrSimpleFunction>) {
-    for (fn in fns) {
-      val original = originalBodies.remove(fn) ?: continue
-      fn.body = original
-    }
+    for (fn in fns) restoreOriginalBody(fn)
   }
 
   /** Record a skip keyed by a file-facade `<File>Kt` (no user IrClass). */

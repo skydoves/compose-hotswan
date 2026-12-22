@@ -278,6 +278,84 @@ public class IosKlibClosure private constructor(
         .filterValues { it.isNotEmpty() }
 
     /**
+     * The libraries of [missing] ([missingDependencies]) that really use a library they name: for each, the packages it
+     * imports from that none of the libraries it depends on declares, or `null` when its imports could not be read.
+     *
+     * A klib's `depends` is the whole library set it was compiled against, transitive entries included, not the set it
+     * uses. So a library built against an older version of a dependency can name a library that version had and the
+     * newer one renamed. Compose Multiplatform 1.13 renamed `ui-uikit-cinterop-utils` to `ui-uikit-cinterop-objcUtils`
+     * (same package), and the HotSwan runtime, built against 1.11, still names the old one while importing nothing from
+     * it; konanc builds the caches without it, and refusing turned the delta tier off for every 1.13 app
+     * (#94). A dependency the library does use is still refused, since konanc builds that cache too, without
+     * the library its code calls.
+     *
+     * The packages count as provided only when one of the library's own transitive dependencies in [closure] declares
+     * them, which is the `-l` set konanc builds its cache with ([libraryArgumentsOf]); the library's own packages do not
+     * count. A package is the unit, not a declaration, so a library still missing a declaration of a package that one of
+     * its dependencies also declares is not seen; reading every dependency's declarations would cost a `klib` run per
+     * library. [importedPackagesOf] answers for a library's file, or `null` when it cannot ([IosKlibImports]); a library
+     * it cannot answer for is kept, so a failed read gives today's refusal, never a cache built on a guess.
+     */
+    internal fun requiredMissingDependencies(
+      closure: IosKlibClosure,
+      missing: Map<String, List<String>>,
+      importedPackagesOf: (File) -> Set<String>?,
+    ): Map<String, Set<String>?> {
+      val declaredByFile = HashMap<File, Set<String>>()
+      val required = LinkedHashMap<String, Set<String>?>()
+      for (uniqueName in missing.keys) {
+        val imported = closure[uniqueName]?.file?.let(importedPackagesOf)
+        if (imported == null) {
+          required[uniqueName] = null
+          continue
+        }
+        val declared = HashSet(SYNTHESIZED_PACKAGES)
+        closure.transitiveDependenciesOf(uniqueName).forEach { name ->
+          declared += declaredByFile.getOrPut(closure.nodes.getValue(name).file) { declaredPackagesOf(closure.nodes.getValue(name).file) }
+        }
+        val unprovided = imported - declared
+        if (unprovided.isNotEmpty()) required[uniqueName] = unprovided.toSortedSet()
+      }
+      return required
+    }
+
+    /**
+     * Packages Kotlin/Native synthesizes rather than any klib declares: the IR built-ins and the C and Objective-C
+     * forward declarations. Every library imports from them. A package missing here only makes
+     * [requiredMissingDependencies] keep a refusal, never drop one.
+     */
+    internal val SYNTHESIZED_PACKAGES: Set<String> =
+      setOf("kotlin.internal.ir", "cnames.structs", "objcnames.classes", "objcnames.protocols")
+
+    /**
+     * The packages [klib] declares, in both klib shapes: one `default/linkdata/package_<fqName>` directory each, and
+     * `root_package` for the root package, which is `""` here as in a signature.
+     */
+    internal fun declaredPackagesOf(klib: File): Set<String> {
+      val names: List<String> = when {
+        !klib.exists() -> emptyList()
+        klib.isDirectory -> File(klib, LINKDATA_DIR).list()?.toList().orEmpty()
+        else -> runCatching {
+          ZipFile(klib).use { zip ->
+            zip.entries().asSequence().map { it.name }.filter { it.startsWith("$LINKDATA_DIR/") }
+              .map { it.removePrefix("$LINKDATA_DIR/").substringBefore('/') }.toList()
+          }
+        }.getOrDefault(emptyList())
+      }
+      return names.mapNotNullTo(HashSet()) {
+        when {
+          it == ROOT_PACKAGE_DIR -> ""
+          it.startsWith(PACKAGE_DIR_PREFIX) -> it.removePrefix(PACKAGE_DIR_PREFIX)
+          else -> null
+        }
+      }
+    }
+
+    private const val LINKDATA_DIR = "default/linkdata"
+    private const val PACKAGE_DIR_PREFIX = "package_"
+    private const val ROOT_PACKAGE_DIR = "root_package"
+
+    /**
      * The native archives that implement a klib's cinterop stubs (the `.a` files under
      * `targets/<target>/included`), extracted out of a zip-form klib into [extractRoot] when needed.
      *

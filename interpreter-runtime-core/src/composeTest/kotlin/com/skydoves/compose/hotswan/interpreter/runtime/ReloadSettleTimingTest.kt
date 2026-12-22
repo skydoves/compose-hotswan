@@ -233,6 +233,9 @@ class ReloadSettleTimingTest {
     val settled = s.awaitSettle(gen, 0)
     assertNotNull("the poll after the frame publishes the settle", settled)
     assertTrue("…as proven quiescent, not as capped", settled!!.recomposerIdle)
+    // Issue #101: the count the pusher's verdict reads is the settle's own, taken on this path.
+    assertEquals("the settle counts the composition it re-composed", 1, settled.compositions)
+    assertEquals(1, s.buildReloadConfirm(settled).compositions)
   }
 
   @Test

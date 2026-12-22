@@ -50,6 +50,13 @@ internal class GradleRun(
   }
 }
 
+/**
+ * The first line of Gradle's own output, for a failure with no `* What went wrong:` block (an unknown command-line
+ * option is reported that way). The command echo the log starts with is skipped.
+ */
+internal fun firstGradleLine(lines: List<String>): String? =
+  lines.firstOrNull { it.isNotBlank() && !it.startsWith("$ ") }?.trim()
+
 internal object Gradle {
 
   /**

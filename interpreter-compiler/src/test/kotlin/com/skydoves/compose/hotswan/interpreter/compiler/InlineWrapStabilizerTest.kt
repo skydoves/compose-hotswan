@@ -282,7 +282,7 @@ class InlineWrapStabilizerTest {
     assertTrue(
       "said loudly, with the remedy: ${app.pluginLog}",
       app.pluginLog.any {
-        it.startsWith("WARNING: [HotSwan v2] group-key anchors of a kind this compiler plugin does not know ([$UNKNOWN_KIND])") &&
+        it.startsWith("FIXED_WARNING: [HotSwan v2] group-key anchors of a kind this compiler plugin does not know ([$UNKNOWN_KIND])") &&
           "Resolve `interpreter-compiler` and `interpreter-compiler-pre` at one version" in it
       },
     )

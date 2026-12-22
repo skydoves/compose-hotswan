@@ -16,6 +16,7 @@
 package com.skydoves.compose.hotswan.interpreter.compiler.pre
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -32,10 +33,11 @@ import java.io.File
  * Every input to that decision is present at the injection site, so [ComposeEntryRootWrapper] answers it at
  * compile time, with the offending declaration's file and line. These tests pin both directions: the shapes
  * that must be diagnosed and the shapes that must not be, because a false positive here is a
- * `STRONG_WARNING` on a perfectly good app.
+ * warning on a perfectly good app.
  *
- * `STRONG_WARNING` rather than `ERROR` on purpose: HotSwan is debug-only tooling and must never fail a build
- * the Kotlin compiler would otherwise accept, but the report must also survive `-nowarn`.
+ * `FIXED_WARNING` rather than `ERROR` on purpose: HotSwan is debug-only tooling and must never fail a build
+ * the Kotlin compiler would otherwise accept, `-Werror` included, so every compile here runs under
+ * `allWarningsAsErrors` (#93); the report must also survive `-nowarn`.
  */
 class ComposeEntryShapeDiagnosticTest {
 
@@ -53,11 +55,26 @@ class ComposeEntryShapeDiagnosticTest {
       ),
       promote = false,
       wrapEntryRoot = true,
+      allWarningsAsErrors = true,
     )
 
-  /** The entry-shape reports only; other strong warnings from this pass would be a different defect. */
+  /** The entry-shape reports only; other HotSwan warnings from this pass would be a different defect. */
   private fun shapeWarnings(r: PreInProcessCompiler.Result): List<String> =
-    r.messages.filter { it.startsWith("STRONG_WARNING") && "HotSwan" in it }
+    r.messages.filter { it.startsWith("FIXED_WARNING") && "HotSwan" in it }
+
+  @Test
+  fun control_anOrdinaryKotlinWarningFailsThisHarnessUnderWerror() {
+    // Without this the `r.success` checks below could pass on a harness that never applied `-Werror`.
+    val r = compile(
+      "werror-control",
+      """
+      @Deprecated("old") fun old(): Int = 1
+      fun use(): Int = old()
+      """,
+    )
+    assertFalse("a deprecation warning must fail the compile under -Werror: ${r.messages}", r.success)
+    assertTrue(r.messages.toString(), r.messages.any { "warnings found and -Werror specified" in it })
+  }
 
   // ── The shapes that must be diagnosed ────────────────────────────────────────────────────────────────
 
@@ -203,7 +220,7 @@ class ComposeEntryShapeDiagnosticTest {
     // Still a graceful degrade: reported, never fatal.
     assertTrue("an unresolvable fqName must not fail the compile: ${r.messages}", r.success)
 
-    val warned = r.messages.filter { it.startsWith("WARNING") && "cross-module EXIT registrar" in it }
+    val warned = r.messages.filter { it.startsWith("FIXED_WARNING") && "cross-module EXIT registrar" in it }
     assertEquals("the dropped registrar must be reported exactly once; got $warned", 1, warned.size)
     assertTrue("must name the fqName that was dropped: ${warned.single()}", "com.nowhere.doesNotExist" in warned.single())
     assertTrue(

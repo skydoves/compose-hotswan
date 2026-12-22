@@ -283,7 +283,7 @@ private object DaemonState {
  * The set is the requested one: [HotSwanIosReloadDeltaTask.buildDelta] reads the `-PhotswanIosDeltaDecls`
  * request before `konanc` starts. `DeltaInstallEntryInjector` can still drop keys it cannot carry (one it
  * cannot adapt, one two composables share, one over the arity ceiling, one that escapes a reference),
- * reporting each as a `STRONG_WARNING` (`reload delta cannot carry ...`), but that count reaches no file
+ * reporting each as a compiler warning (`reload delta cannot carry ...`), but that count reaches no file
  * the host reads; see [iosDeltaRouteFor] for what the host catches instead. Closing the gap needs a
  * compiler-written sidecar with its own freshness witness, like `op-stream-adapter-subjects.json`.
  *

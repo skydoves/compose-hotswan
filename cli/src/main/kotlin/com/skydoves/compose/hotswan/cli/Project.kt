@@ -241,7 +241,7 @@ internal object Fingerprint {
    * @param isolated whether discovery runs as under isolated projects ([usesIsolatedProjects]). Part of the key because
    *   the user's own `gradle.properties` can switch it, and that file is outside the project.
    */
-  fun of(root: File, model: ProjectModel?, isolated: Boolean = usesIsolatedProjects(root)): String {
+  fun of(root: File, model: ProjectModel?, isolated: Boolean = usesIsolatedProjects(root), gradleArgs: List<String> = emptyList()): String {
     val files = buildList {
       listOf("settings.gradle.kts", "settings.gradle", "gradle.properties", "build.gradle.kts", "build.gradle")
         .forEach { add(File(root, it)) }
@@ -264,6 +264,11 @@ internal object Fingerprint {
     val digest = MessageDigest.getInstance("SHA-256")
     digest.update(CACHE_VERSION.toByteArray())
     digest.update(byteArrayOf(if (isolated) 1 else 0))
+    // The user's Gradle arguments can change which modules apply HotSwan (#98).
+    gradleArgs.forEach {
+      digest.update(it.toByteArray())
+      digest.update(byteArrayOf(0))
+    }
     for (f in files.distinctBy { it.path }.sortedBy { it.path }) {
       digest.update(f.path.toByteArray())
       if (f.isFile) {

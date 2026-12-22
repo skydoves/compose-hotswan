@@ -107,6 +107,21 @@ class ReloadConfirmTest {
     assertTrue("an old pusher must still see a thrown composition", c.settled && c.caughtCount > 0)
   }
 
+  // Issue #101: a `:worker` process settled cleanly with nothing to re-compose, and the pusher read that as
+  // rendered. The confirm carries the count the settle read, and `-1` where it read none.
+  @Test fun `the confirm carries the settle's composition count, and -1 when none was read`() {
+    val s = server()
+    assertEquals(0, s.buildReloadConfirm(record().copy(compositions = 0)).compositions)
+    assertEquals(2, s.buildReloadConfirm(record().copy(compositions = 2)).compositions)
+    assertEquals("a record that read none", -1, s.buildReloadConfirm(record()).compositions)
+    assertEquals("no settle recorded", -1, s.buildReloadConfirm(null).compositions)
+  }
+
+  @Test fun `a process whose Recomposer cannot be read reports an unknown count, never zero`() {
+    // This suite has no compose-runtime on its classpath; `CompositionCountTest` (composeTest) counts real ones.
+    assertEquals(-1, RecomposerInvalidator.compositionCount(javaClass.classLoader!!))
+  }
+
   @Test fun `a clean settle demands no restart`() {
     assertEquals("", server().buildReloadConfirm(record(caught = emptyList())).restartReason)
     assertEquals("", server().buildReloadConfirm(null).restartReason)

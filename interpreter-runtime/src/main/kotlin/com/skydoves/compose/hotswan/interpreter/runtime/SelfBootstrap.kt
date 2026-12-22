@@ -23,7 +23,8 @@ import android.app.Application
  * Android self-bootstrap, called reflectively by the platform-neutral core (`Interpreter.bootstrapDispatcher`)
  * when an instrumented class dispatches before [HotSwanV2Initializer] has run (for example from an earlier
  * androidx.startup initializer). Installs the baseline for the live process Application; a no-op if there is
- * none yet or it is already installed.
+ * none yet, it is already installed, or this process hosts none of the app's Activities (#101: a Service
+ * in its own process reaches this first, since the startup initializer runs only in the app's default process).
  *
  * Kept in its own file so loading this class pulls in only `android.app.Application`, not the androidx
  * classes `HotSwanRootKt` references. The JVM name and signature are pinned by `HotSwanRootSelfBootstrapTest`.

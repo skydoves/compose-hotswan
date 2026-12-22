@@ -557,7 +557,7 @@ internal class ReloadableAdapterInjector(
 
   /**
    * Writes the exclusion sidecar and one aggregate compiler message (details stay in the JSON), as
-   * `WARNING` only when there were candidates but nothing was adapted. Uses the message collector,
+   * `FIXED_WARNING` only when there were candidates but nothing was adapted. Uses the message collector,
    * since the Kotlin daemon swallows stdout. Best effort.
    */
   private fun reportExclusions(moduleFragment: IrModuleFragment, adaptedCount: Int) {
@@ -590,7 +590,7 @@ internal class ReloadableAdapterInjector(
       .joinToString(", ") { "${it.key}=${it.value}" }
     val severity =
       if (candidateCount > 0 && adaptedCount == 0) {
-        CompilerMessageSeverity.WARNING
+        CompilerMessageSeverity.FIXED_WARNING
       } else {
         CompilerMessageSeverity.INFO
       }
@@ -633,12 +633,12 @@ internal class ReloadableAdapterInjector(
   }
 
   /**
-   * A separate `STRONG_WARNING` for [AdapterSkipReasonCode.COMPOSER_HOLDER_UNRECOGNIZED], which
+   * A separate `FIXED_WARNING` for [AdapterSkipReasonCode.COMPOSER_HOLDER_UNRECOGNIZED], which
    * means HotSwan's model of the Compose lowering is out of date and the socket fast path is down,
    * not that the user's code is ineligible. In the summary line it would look like "no adaptable
    * composables". The IDE hides warnings under `-q`, so the exclusion sidecar carries the same
-   * signal, and the discriminator in [tryTransform] is conservative because `allWarningsAsErrors`
-   * would turn a false positive into a failed build.
+   * signal. The discriminator in [tryTransform] stays conservative: a false positive would tell the
+   * user hot reload is down when it is not.
    */
   private fun reportComposerHolderContractBreak(adaptedCount: Int) {
     val broken = declined.count {
@@ -652,7 +652,7 @@ internal class ReloadableAdapterInjector(
     val allBroken = broken == candidateCount
     runCatching {
       messageCollector.report(
-        CompilerMessageSeverity.STRONG_WARNING,
+        CompilerMessageSeverity.FIXED_WARNING,
         "[HotSwan v2] " +
           (if (reloadDead) "HOT RELOAD IS DISABLED for this module" else "hot reload is degraded") +
           " — $broken Compose-lowered @Composable(s)" +

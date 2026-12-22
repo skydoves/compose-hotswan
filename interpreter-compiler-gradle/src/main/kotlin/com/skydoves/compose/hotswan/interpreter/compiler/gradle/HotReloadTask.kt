@@ -559,6 +559,12 @@ internal data class RenderConfirmation(
    * tree.
    */
   val restartReason: String = "",
+  /**
+   * How many compositions the answering process held when the settle ended; `-1` when the runtime is too old to
+   * report it. `0` means the process has no Compose UI, so a clean settle there re-composed nothing
+   * (#101). See `Messages.ReloadConfirm.compositions`.
+   */
+  val compositions: Int = -1,
 ) {
   /**
    * The composition threw while recomposing this reload: the classes are registered and the reply was
@@ -571,6 +577,9 @@ internal data class RenderConfirmation(
 
   /** The composition ran and Compose caught nothing. */
   val clean: Boolean get() = settled && caughtCount == 0
+
+  /** A clean settle in a process with no composition: nothing re-composed, so `not-rendered` for this reason alone. */
+  val noComposition: Boolean get() = clean && invalidationError.isBlank() && compositions == 0
 }
 
 /** One int field out of a confirm reply body; `null` when absent or unparseable. */
@@ -602,6 +611,8 @@ internal fun parseRenderConfirmation(json: String): RenderConfirmation? {
     invalidationError = confirmString(json, "invalidationError"),
     // Absent on older runtimes, giving `""`: no restart demanded.
     restartReason = confirmString(json, "restartReason"),
+    // Absent on older runtimes, giving `-1`: not read, so the verdict is what it was before the field.
+    compositions = (confirmLong(json, "compositions") ?: -1).toInt(),
   )
 }
 
@@ -688,6 +699,18 @@ internal fun parseHeartbeatPackageName(payloadJson: String): String? =
 internal fun parseHeartbeatHotswanVersion(payloadJson: String): String? =
   parseHeartbeatField(payloadJson, "hotswanVersion")
 
+/** `Messages.Heartbeat.processName` out of a heartbeat reply body; null when absent/blank. */
+internal fun parseHeartbeatProcessName(payloadJson: String): String? =
+  parseHeartbeatField(payloadJson, "processName")
+
+/** `Messages.Heartbeat.uiProcesses` out of a heartbeat reply body; empty when absent. */
+internal fun parseHeartbeatUiProcesses(payloadJson: String): List<String> =
+  HotReloadTask.extractJsonStringArray(payloadJson, "uiProcesses").filter { it.isNotBlank() }
+
+/** `Messages.Heartbeat.pid` out of a heartbeat reply body; null when absent or `-1` (not reported). */
+internal fun parseHeartbeatPid(payloadJson: String): Int? =
+  Regex("\"pid\"\\s*:\\s*(-?\\d+)").find(payloadJson)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
+
 /** Whether a reply body is a heartbeat at all: every one ever encoded carries its `timestamp`. */
 internal fun isHeartbeatBody(payloadJson: String): Boolean =
   Regex("\"timestamp\"\\s*:\\s*-?\\d+").containsMatchIn(payloadJson)
@@ -706,6 +729,9 @@ internal fun isHeartbeatBody(payloadJson: String): Boolean =
  *   nulls this is evidence: a frozen, locked or debugger-paused app, which no push can reach either.
  * @property answered the app replied with a heartbeat. Only then does a missing [hotswanVersion] mean anything.
  * @property hotswanVersion the HotSwan version the app was built with; null from a runtime older than the field.
+ * @property processName the name of the app process that answered; null from a runtime older than the field.
+ * @property uiProcesses the app's processes that host its Activities; empty from a runtime older than the field.
+ * @property pid the answering process's pid; null when not reported.
  */
 internal class AppIdentity(
   val sessionId: String?,
@@ -713,7 +739,29 @@ internal class AppIdentity(
   val unresponsive: Boolean = false,
   val answered: Boolean = false,
   val hotswanVersion: String? = null,
-)
+  val processName: String? = null,
+  val uiProcesses: List<String> = emptyList(),
+  val pid: Int? = null,
+) {
+  /**
+   * The answering process, when the app proves it hosts none of its Activities (#101):
+   * `pkg:worker (pid 1234)`. Null when it is a UI process or either side is unreported (an older runtime), which
+   * behaves as before.
+   *
+   * A runtime starts its server only in a UI process unless its process gate is switched off, so this is the state
+   * that gate exists to prevent: a reload here is installed in a process with no screen.
+   */
+  val nonUiProcess: String?
+    get() {
+      val name = processName?.takeIf { it.isNotBlank() } ?: return null
+      if (uiProcesses.isEmpty() || name in uiProcesses) return null
+      return describeProcess()
+    }
+
+  /** `pkg:worker (pid 1234)`, or null when the app named no process. */
+  fun describeProcess(): String? =
+    processName?.takeIf { it.isNotBlank() }?.let { name -> if (pid != null) "$name (pid $pid)" else name }
+}
 
 /**
  * The HotSwan version the app on the other end was built with, when it differs from [pusherVersion]: null
@@ -924,6 +972,9 @@ internal fun probeAppIdentity(host: String, port: Int, readTimeoutMs: Int): AppI
       parseHeartbeatPackageName(body),
       answered = isHeartbeatBody(body),
       hotswanVersion = parseHeartbeatHotswanVersion(body),
+      processName = parseHeartbeatProcessName(body),
+      uiProcesses = parseHeartbeatUiProcesses(body),
+      pid = parseHeartbeatPid(body),
     )
   }
 }.getOrElse { failure ->
@@ -1832,6 +1883,15 @@ internal object HotReloadMarkers {
   }
 
   /**
+   * The push carried nothing new: only classes this app process already reported not hot reloadable (#95),
+   * which a push always carries again because the app does not hold them. The benign `no-classes` head, as for a save
+   * that changed nothing; a `note` beside it names what still runs its installed code.
+   */
+  fun noClassesOnlyReported(count: Int): String =
+    "hotReload: no-classes — nothing new to apply: the push carried only $count class(es) this app process already " +
+      "reported not hot reloadable"
+
+  /**
    * The refused declarations a reload's edit changed ([HotReloadTask.reportRefusedEdits]), each with why it is not
    * reloaded, and over how many of the reload's modules the install could be compared. Printed with `0` as well, so a
    * reader can tell this check from an older plugin that never made it. Not a `hotReload:` head, which the outcome
@@ -2101,14 +2161,17 @@ internal object HotReloadMarkers {
    * round-trip after the reply was consumed and reports the device's own post-settle reading:
    *
    *  - `not-rendered`: Compose caught a throwable while recomposing this reload (the runtime clears the list
-   *    at reload start, so the read is attributable). Routed through the IDE's amber `partial:` channel,
-   *    never red: the classes were applied, and inverting `ok` would also stop the literal fast path from
-   *    re-anchoring its baseline.
+   *    at reload start, so the read is attributable), or the process that took it hosts none of the app's
+   *    Activities ([uiProcesses] non-empty) and holds no composition ([compositions] `0`, #101), so
+   *    nothing of this edit can reach a screen. Routed through the IDE's amber `partial:` channel, never red: the
+   *    classes were applied, and inverting `ok` would also stop the literal fast path from re-anchoring its baseline.
    *  - `rendered`: the composition settled and Compose caught nothing. Worded as what was measured
    *    ("settled", "caught 0"), not as "your edit is on screen": it proves the recompose ran without
    *    throwing, which is more than the reply proves and less than a pixel.
-   *  - did not report: no answer, an older runtime, a timeout, or a settle superseded by a newer reload.
-   *    Unproven, never a failure, so it carries no parseable outcome head.
+   *  - did not report: no answer, an older runtime, a timeout, or a settle superseded by a newer reload; or a UI
+   *    process that held no composition when the settle ended (just launched, recreating, or showing no Compose
+   *    screen), whose next composition runs the edit. Unproven, never a failure, so it carries no parseable outcome
+   *    head.
    *
    * `recomposerIdle == false` means the drain ended at its poll cap rather than on a quiescent Recomposer.
    * The settle still ran and the error list was still read, so the verdict stands, but the wording drops
@@ -2122,6 +2185,9 @@ internal object HotReloadMarkers {
     firstErrorClass: String,
     firstErrorMessage: String,
     invalidationError: String = "",
+    compositions: Int = -1,
+    process: String? = null,
+    uiProcesses: List<String> = emptyList(),
   ): String {
     // HotSwan's own invalidation threw: checked before `settled` on purpose. This is a hard fact however the
     // settle went (the throwable is ours), and gating it behind `settled` would hide the worst sub-case, where
@@ -2156,6 +2222,11 @@ internal object HotReloadMarkers {
         "while re-composing them: $cause$detail$more. Your edit did NOT reach the screen; the app " +
         "is showing the pre-reload UI (or a blank one). Check `adb logcat -s ComposeInternal:E`."
     }
+    if (compositions == 0) {
+      // Only a process proven to host no Activity is a screen this edit can never reach. A UI process with no
+      // composition yet (a cold start racing the push, a recreate) composes the new code next (#101 review).
+      return if (uiProcesses.isNotEmpty()) noComposition(process, uiProcesses) else noCompositionYet(process)
+    }
     // The noun is `throwable(s)`, not `error(s)`: the IDE's `classifyLogColor` matches `\b(failed|error)\b`,
     // and `error(` is a word-boundary match, so the success line would be colored as an error. The IDE also
     // recognizes this line's head structurally; neither fix alone survives a future rewording.
@@ -2165,6 +2236,33 @@ internal object HotReloadMarkers {
     return "hotReload: rendered — the app re-composed and its composition $quiescent$timing " +
       "with 0 caught throwable(s)"
   }
+
+  /**
+   * The `not-rendered` line for a process that holds no composition (#101): its settle is clean
+   * because there was nothing to re-compose, which must not read as `rendered`. [process] is the answering
+   * process as `name (pid N)`, null when unreported; [uiProcesses] is non-empty only when the app proved [process]
+   * hosts none of its Activities.
+   */
+  fun noComposition(process: String?, uiProcesses: List<String>): String =
+    "hotReload: not-rendered — " + noCompositionCaveat(process, uiProcesses)
+
+  /**
+   * The headless `render-unconfirmed` line for a process that may show UI but held no composition when the settle
+   * ended: nothing re-composed, so `rendered` would be a lie, and the next composition runs the edit, so
+   * `not-rendered` would be one too.
+   */
+  fun noCompositionYet(process: String?): String =
+    "hotReload: render-unconfirmed — " + noCompositionCaveat(process, emptyList())
+
+  /**
+   * Said before the push when the app proves the endpoint hosts none of its Activities (#101). A note,
+   * not a refusal: the runtime starts a server there only with its process gate switched off, which someone did on
+   * purpose, and the render verdict that follows reports from the composition count whether anything is on screen.
+   */
+  fun notUiProcess(process: String, uiProcesses: List<String>, host: String, port: Int): String =
+    NOTE + "$host:$port is answered by `$process`, which hosts none of the app's Activities (they run in " +
+      uiProcesses.joinToString { "`$it`" } + "): the app's process gate is off (`debug.hotswan.processGate`), so " +
+      "that process started HotSwan and took files/$HOTSWAN_PORT_FILE_NAME. This push reaches only that process."
 
   /** How many source files the `delivering` line names before it collapses into `(+N more)`. */
   private const val DELIVERING_FILE_LIST_CAP: Int = 12
@@ -3071,6 +3169,12 @@ public abstract class HotReloadTask : DefaultTask() {
         )
       }
     }
+    // The right app, but a process of it with no screen (#101). Only an app whose process gate was turned
+    // off gets here, so this is said rather than refused; the render verdict then reports what that process showed.
+    val nonUiProcess = identity.nonUiProcess
+    if (nonUiProcess != null) {
+      logger.quiet(HotReloadMarkers.notUiProcess(nonUiProcess, identity.uiProcesses, h, p))
+    }
     val deviceSessionId = identity.sessionId
     if (deviceSessionId == null) {
       logger.info(
@@ -3528,6 +3632,24 @@ public abstract class HotReloadTask : DefaultTask() {
         // derivations below degrade on it rather than present an old runtime as a decline.
         val appliedCount = extractJsonInt(response, "appliedCount")?.toIntOrNull() ?: -1
         val refusedClasses = extractJsonStringArray(response, "refusedClasses")
+        // Edited classes nothing the app runs can reach (#95). The app holds none of them, so they are
+        // never recorded as delivered: the next push carries them again, and a rebuild and reinstall applies them.
+        val notReloadableClasses = extractJsonStringArray(response, "notReloadableClasses")
+        val notReloadable = NotReloadableClasses.of(
+          notReloadableClasses,
+          extractJsonStringArray(response, "notReloadableSeenClasses"),
+          unrunTemplates = NotReloadableClasses.unreferencedTemplates(
+            notReloadableClasses,
+            pushedBytes = { name -> interpClasses[name]?.let { Base64.getDecoder().decode(it) } },
+            classFiles = { allClassFilesUnfiltered },
+          ),
+        )
+        if (!notReloadable.isEmpty) {
+          receipt.notReloadable = receipt.notReloadable.orEmpty() + notReloadable.edited.map { it to NotReloadableClasses.WHY }
+          receipt.pendingRebuild = receipt.pendingRebuild.orEmpty() + notReloadable.pending
+        }
+        val notReloadableNote = notReloadable.edited.takeIf { it.isNotEmpty() }?.let(NotReloadableClasses::sentence)
+        val pendingNote = notReloadable.pending.takeIf { it.isNotEmpty() }?.let(NotReloadableClasses::pendingSentence)
         // The receipt's `acceptedClasses` is the install count. `appliedCount`'s contract ("how many of
         // `reloadedCount`'s classes the device actually took into effect") holds whichever way
         // `reloadedCount` is defined, so a field sourced from it stays correct. It is also what the iOS leg
@@ -3549,8 +3671,21 @@ public abstract class HotReloadTask : DefaultTask() {
         // not shadow-eligible) comes back with reloadedCount=0 and an empty `skippedRClasses`, with the reason
         // in `message`. Keying only on `skippedClasses` would let that case print
         // `applied` with `reloadedCount=0`, a green `reloaded (0 class(es))` over an edit that did not take effect.
-        val allSkipped = reloadedCount == 0 && (skippedClasses.isNotEmpty() || !skippedMsg.isNullOrBlank())
-        if (allSkipped) {
+        //
+        // A push whose edit changed only not-hot-reloadable classes installs nothing too, and must not print `applied`.
+        val allSkipped = reloadedCount == 0 &&
+          (skippedClasses.isNotEmpty() || !skippedMsg.isNullOrBlank() || notReloadable.edited.isNotEmpty())
+        // One that carried only classes the app already reported (they ride every push until a reinstall), or a
+        // template nothing runs, had nothing new to apply: a save that changed nothing else is the benign outcome it
+        // always was, not a red over an older verdict, and not `applied` with a count of 0.
+        val nothingNew = !allSkipped && reloadedCount == 0 && notReloadableClasses.isNotEmpty()
+        if (nothingNew) {
+          receipt.outcome = ReceiptLegOutcome.NO_CLASSES
+          receipt.message = pendingNote.orEmpty()
+          logger.quiet(HotReloadMarkers.noClassesOnlyReported(notReloadableClasses.size))
+          if (pendingNote != null) logger.quiet(HotReloadMarkers.NOTE + pendingNote)
+        } else if (allSkipped) {
+          val skippedNote = listOfNotNull(skippedMsg?.takeIf { it.isNotBlank() }, notReloadableNote, pendingNote).joinToString(" ")
           // Distinct "nothing applied" outcome: the server registered zero classes, so the edit did not take
           // effect. Neither a generic success nor a hard failure; the IDE parses
           // the `nothing-applied` marker and tells the user to reinstall for the listed classes. Logged
@@ -3560,8 +3695,8 @@ public abstract class HotReloadTask : DefaultTask() {
           // the same refusal twice (once as a caveat, since `caveated` is `PARTIAL || declinedClasses > 0`,
           // and once as "did NOT reach the screen"). `NOTHING_APPLIED` is itself the total-decline signal.
           receipt.declinedClasses = skippedClasses.size
-          receipt.message = skippedMsg.orEmpty()
-          logger.quiet(HotReloadMarkers.nothingApplied(skippedClasses, skippedMsg))
+          receipt.message = skippedNote
+          logger.quiet(HotReloadMarkers.nothingApplied(skippedClasses, skippedNote))
         } else {
           receipt.outcome = ReceiptLegOutcome.APPLIED
           // The receipt gets the device's real numbers, while the marker line keeps printing `reloadedCount`:
@@ -3621,7 +3756,16 @@ public abstract class HotReloadTask : DefaultTask() {
                 settled = it.settled,
                 caughtCount = it.caughtCount,
                 invalidationError = it.invalidationError.orEmpty(),
+                compositions = it.compositions,
+                nonUiProcess = nonUiProcess != null,
               )
+            }
+            // Which process the verdict describes, named by the heartbeat this push already read; the UI processes
+            // are named only where the app proved the answering one is not among them.
+            val answeredBy = identity.describeProcess()
+            val uiProcessesIfOther = if (nonUiProcess != null) identity.uiProcesses else emptyList()
+            if (confirmation?.noComposition == true) {
+              receipt.renderCaveat = noCompositionCaveat(answeredBy, uiProcessesIfOther)
             }
             logger.quiet(
               HotReloadMarkers.renderConfirmation(
@@ -3632,6 +3776,9 @@ public abstract class HotReloadTask : DefaultTask() {
                 firstErrorClass = confirmation?.firstErrorClass.orEmpty(),
                 firstErrorMessage = confirmation?.firstErrorMessage.orEmpty(),
                 invalidationError = confirmation?.invalidationError.orEmpty(),
+                compositions = confirmation?.compositions ?: -1,
+                process = answeredBy,
+                uiProcesses = uiProcessesIfOther,
               ),
             )
             // The restart verdict reaches the save that caused it, not the next one. The runtime latches a
@@ -3661,6 +3808,15 @@ public abstract class HotReloadTask : DefaultTask() {
             receipt.message = skippedMsg
             logger.quiet(HotReloadMarkers.partial(skippedMsg))
           }
+          // The rest applied, but this edit also changed classes the app cannot run (#95): amber in the
+          // IDE, and the receipt's `notReloadable` makes the CLI say NOT_RELOADABLE. A class an earlier reload already
+          // reported only gets a note, so an edit elsewhere is not painted with an older verdict.
+          if (notReloadableNote != null) {
+            receipt.outcome = ReceiptLegOutcome.PARTIAL
+            receipt.message = listOfNotNull(skippedMsg?.takeIf { it.isNotBlank() }, notReloadableNote).joinToString(" ")
+            logger.quiet(HotReloadMarkers.partial(notReloadableNote))
+          }
+          if (pendingNote != null) logger.quiet(HotReloadMarkers.NOTE + pendingNote)
           // Carried every class and installed none. `-1` (a runtime older than the counter) says nothing.
           // See [HotReloadMarkers.nothingInstalled].
           if (appliedCount == 0 && reloadedCount > 0) {
@@ -3705,9 +3861,12 @@ public abstract class HotReloadTask : DefaultTask() {
           // withheld class recorded as delivered would be considered unchanged by the next build and the edit
           // would be lost. The same goes for classes the device refused to install (`Ok.refusedClasses`, the
           // DEX-resident branch): recording them would claim bytes the app does not hold, and the
-          // `nothing-installed` line could never fire again because the class would not be pushed.
+          // `nothing-installed` line could never fire again because the class would not be pushed. And for the classes
+          // the app cannot run (`Ok.notReloadableClasses`): recorded, the next push would skip them, and a re-run with
+          // `--restart` would find nothing to restart for (#95).
+          val notHeld = skippedClasses + refusedClasses + withheldOrigins.map { it.first.internalName } + notReloadableClasses
           promotePendingFingerprints(
-            skippedClasses + refusedClasses + withheldOrigins.map { it.first.internalName },
+            notHeld,
             // What this push actually delivered: a class the host dropped after the changed-set diff
             // (`-Dhotswan.only`, an unreadable class file) must not have its fingerprint advanced.
             //

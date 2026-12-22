@@ -107,6 +107,23 @@ class NotRenderedSignalTest {
     assertTrue("must classify as partial_reinstall (amber), not green", result.message.contains("partial"))
   }
 
+  // Issue #101: a reload into a process with no composition is `not-rendered` too, and nothing threw there. The
+  // line is what `:app:hotReloadDebug` printed for the reproducer's `:worker` on an API 34 emulator.
+  @Test fun `a reload into a process with no composition is amber and is not called a throw`() {
+    val noComposition =
+      "hotReload: not-rendered — the class(es) were applied in `sample.hotswan:worker (pid 4780)`, which hosts none " +
+        "of the app's Activities (they run in `sample.hotswan`) and holds no composition, so nothing re-composed and " +
+        "your edit is NOT on screen. That process started HotSwan because the app's process gate is off " +
+        "(`debug.hotswan.processGate`), and it took files/hotswan_v2_port from the app's screen. Run " +
+        "`adb shell setprop debug.hotswan.processGate true`, restart the app, and save again."
+    val result = parseReloadOutcome("$capability\nhotReload: applied — reloadedCount=3\n$noComposition\n", 0)
+    assertTrue(result.ok)
+    assertTrue(result.message, result.message.startsWith("reloaded (3 class(es)) — partial: "))
+    assertTrue(result.message, result.message.contains("NOT on screen"))
+    assertTrue(result.message, result.message.contains("sample.hotswan:worker (pid 4780)"))
+    assertFalse("nothing threw: ${result.message}", result.message.contains("THREW"))
+  }
+
   @Test fun `THE POINT — the same reload reads GREEN today and AMBER once the app answers`() {
     // One variable: whether the post-settle round-trip found a caught throwable. Without it, every
     // success would be a receipt for "I wrote the map".

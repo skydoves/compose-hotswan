@@ -493,6 +493,24 @@ public object RecomposerInvalidator {
   }.getOrDefault(-1 to -1)
 
   /**
+   * How many compositions this process's running Recomposers hold, parked ones included; `-1` when a Recomposer
+   * could not be read. `0` means this process has no Compose UI a reload could re-compose (#101).
+   */
+  internal fun compositionCount(classLoader: ClassLoader): Int = runCatching {
+    var total = 0
+    // Only a read set may be empty: an unreadable one is unknown, never the "no UI" a `0` reports.
+    for (info in runningRecomposerInfosOrNull(classLoader) ?: return@runCatching -1) {
+      val recomposer = info?.let { resolveRecomposerInfoOuter(it) } ?: return@runCatching -1
+      // A Compose that stores its compositions some other way is unknown, never the 0 that reads not-rendered
+      // (#101).
+      val known = readKnownCompositionsOrNull(recomposer) ?: return@runCatching -1
+      // A runtime with no parking field parks nothing, so an unknown parked count adds none.
+      total += known.size + (parkedCompositionCount(recomposer) ?: 0)
+    }
+    total
+  }.getOrDefault(-1)
+
+  /**
    * Hands one live composition's composer to [ComposeRuntimeAdvisory] (at most one advisory per
    * process). The whole-tree pass does this as a side effect of walking every composition; a session of
    * code-token reloads never walks them, and would otherwise never hear about a Compose runtime defect.
@@ -607,12 +625,16 @@ public object RecomposerInvalidator {
   }.getOrElse { "unreadable: ${it::class.java.simpleName}" }
 
   /** The current value of `Recomposer.Companion.getRunningRecomposers()`. */
+  private fun getRunningRecomposerInfos(classLoader: ClassLoader): Set<Any?> =
+    runningRecomposerInfosOrNull(classLoader) ?: emptySet()
+
+  /** [getRunningRecomposerInfos], or null when the value could not be read, which is not "no Recomposer". */
   @Suppress("UNCHECKED_CAST")
-  private fun getRunningRecomposerInfos(classLoader: ClassLoader): Set<Any?> {
+  private fun runningRecomposerInfosOrNull(classLoader: ClassLoader): Set<Any?>? {
     val cached = getRunningRecomposersCache ?: resolveGetRunningRecomposers(classLoader).also {
       getRunningRecomposersCache = it
     }
-    val stateFlow = cached.method.invoke(cached.receiver) ?: return emptySet()
+    val stateFlow = cached.method.invoke(cached.receiver) ?: return null
     val getValue = stateFlowGetValueMethod?.takeIf { it.declaringClass.isInstance(stateFlow) }
       ?: try {
         stateFlow.javaClass.getMethod("getValue").apply { isAccessible = true }
@@ -624,7 +646,7 @@ public object RecomposerInvalidator {
           e,
         )
       }.also { stateFlowGetValueMethod = it }
-    return (getValue.invoke(stateFlow) as? Set<Any?>) ?: emptySet()
+    return getValue.invoke(stateFlow) as? Set<Any?>
   }
 
   private fun resolveGetRunningRecomposers(classLoader: ClassLoader): CachedCall {
@@ -658,13 +680,16 @@ public object RecomposerInvalidator {
     return field.get(info)
   }
 
+  private fun readKnownCompositions(recomposer: Any): List<Any> = readKnownCompositionsOrNull(recomposer) ?: emptyList()
+
+  /** [readKnownCompositions], or null when the field holds something other than a list, which is not "none". */
   @Suppress("UNCHECKED_CAST")
-  private fun readKnownCompositions(recomposer: Any): List<Any> {
+  private fun readKnownCompositionsOrNull(recomposer: Any): List<Any>? {
     val cached = knownCompositionsField?.takeIf { it.declaringClass.isInstance(recomposer) }
     val field = cached ?: recomposer.javaClass.getDeclaredField("_knownCompositions")
       .apply { isAccessible = true }
       .also { knownCompositionsField = it }
-    return ((field.get(recomposer) as? List<Any>) ?: emptyList()).let { ArrayList(it) }
+    return (field.get(recomposer) as? List<Any>)?.let { ArrayList(it) }
   }
 
   /**

@@ -45,6 +45,12 @@ class ClassCodeDigestTest {
     val extraField: Boolean = false,
     val finalClass: Boolean = true,
     val tag: String? = null,
+    val keyMetaOffset: Int? = null,
+    val traceKey: Int = 2108702720,
+    val traceInfo: String? = null,
+    val traceOwner: String = "androidx/compose/runtime/ComposerKt",
+    val sourceInfo: String? = null,
+    val loggedString: String? = null,
   )
 
   private fun Build.bytes(): ByteArray {
@@ -77,7 +83,32 @@ class ClassCodeDigestTest {
     if (extraField) cw.visitField(Opcodes.ACC_PRIVATE, "added", "I", null, null).visitEnd()
     cw.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "label", "(Z)Ljava/lang/String;", null, null).apply {
       parameterName?.let { visitParameter(it, 0) }
+      keyMetaOffset?.let { offset ->
+        visitAnnotation("Landroidx/compose/runtime/internal/FunctionKeyMeta;", false).apply {
+          visit("key", 2108702720)
+          visit("startOffset", offset)
+          visit("endOffset", offset + 50)
+          visitEnd()
+        }
+      }
       visitCode()
+      // The Compose compiler's tooling calls, each with its string last.
+      traceInfo?.let { info ->
+        visitLdcInsn(traceKey)
+        visitInsn(Opcodes.ICONST_0)
+        visitInsn(Opcodes.ICONST_M1)
+        visitLdcInsn(info)
+        visitMethodInsn(Opcodes.INVOKESTATIC, traceOwner, "traceEventStart", "(IIILjava/lang/String;)V", false)
+      }
+      sourceInfo?.let { info ->
+        visitInsn(Opcodes.ACONST_NULL)
+        visitLdcInsn(info)
+        visitMethodInsn(Opcodes.INVOKESTATIC, "androidx/compose/runtime/ComposerKt", "sourceInformation", "(Landroidx/compose/runtime/Composer;Ljava/lang/String;)V", false)
+      }
+      loggedString?.let { text ->
+        visitLdcInsn(text)
+        visitMethodInsn(Opcodes.INVOKESTATIC, "org/app/Log", "d", "(Ljava/lang/String;)V", false)
+      }
       val start = Label()
       val other = Label()
       val end = Label()
@@ -94,7 +125,7 @@ class ClassCodeDigestTest {
       visitInsn(Opcodes.ARETURN)
       visitLabel(end)
       visitLocalVariable(localName, "Z", null, start, end, 0)
-      visitMaxs(1, 1)
+      visitMaxs(4, 1)
       visitEnd()
     }
     cw.visitEnd()
@@ -123,6 +154,33 @@ class ClassCodeDigestTest {
     // The two line-bearing annotations are dropped whatever lines they carry, not only when absent on one side.
     assertEquals(digest(installed.copy(smapAnnotation = "12")), digest(installed.copy(smapAnnotation = "452")))
     assertEquals(digest(installed.copy(coroutineLine = 12)), digest(installed.copy(coroutineLine = 452)))
+  }
+
+  @Test fun `the source positions Compose writes into the code do not move it`() {
+    val samePositions = mapOf(
+      "FunctionKeyMeta offsets" to (installed.copy(keyMetaOffset = 281) to installed.copy(keyMetaOffset = 326)),
+      "a traceEventStart name" to (installed.copy(traceInfo = "t.Holder.Show (T.kt:14)") to installed.copy(traceInfo = "t.Holder.Show (T.kt:17)")),
+      "a sourceInformation string" to (installed.copy(sourceInfo = "C(Show)14@281L9") to installed.copy(sourceInfo = "C(Show)17@326L9")),
+    )
+    for ((what, pair) in samePositions) {
+      val (a, b) = pair
+      assertNotEquals("the fixture itself must differ in $what", a.bytes().toList(), b.bytes().toList())
+      assertEquals("$what is a source position", digest(a), digest(b))
+    }
+    assertEquals("FunctionKeyMeta is dropped, not only its offsets", digest(installed), digest(installed.copy(keyMetaOffset = 281)))
+  }
+
+  @Test fun `a string or key next to a Compose call is still code`() {
+    val changed = mapOf(
+      "a string a call outside Compose takes" to (installed.copy(loggedString = "a") to installed.copy(loggedString = "b")),
+      "a string a same-named call outside Compose takes" to
+        (installed.copy(traceInfo = "a", traceOwner = "org/app/Trace") to installed.copy(traceInfo = "b", traceOwner = "org/app/Trace")),
+      "the trace key" to (installed.copy(traceInfo = "i", traceKey = 1) to installed.copy(traceInfo = "i", traceKey = 2)),
+    )
+    for ((what, pair) in changed) {
+      assertNotEquals("$what is code", digest(pair.first), digest(pair.second))
+    }
+    assertNotEquals("a tooling call itself is code", digest(installed), digest(installed.copy(traceInfo = "i")))
   }
 
   @Test fun `any change to what the class executes or declares moves it`() {

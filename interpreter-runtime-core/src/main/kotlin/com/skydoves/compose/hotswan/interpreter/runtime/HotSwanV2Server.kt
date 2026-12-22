@@ -109,6 +109,16 @@ public class HotSwanV2Server(
   private val heapHeadroomBytes: () -> Long = {
     Runtime.getRuntime().let { it.maxMemory() - (it.totalMemory() - it.freeMemory()) }
   },
+  /**
+   * The name of the process this server runs in, reported on [Messages.Heartbeat.processName] with
+   * [uiProcesses] and [processId] so a pusher can tell when it reached an app process with no screen
+   * (#101). `""`, empty and `-1` mean not reported (desktop, tests).
+   */
+  private val processName: String = "",
+  /** The app's processes that host its Activities; see [processName]. */
+  private val uiProcesses: List<String> = emptyList(),
+  /** This process's pid; see [processName]. */
+  private val processId: Int = -1,
 ) {
 
   internal companion object {
@@ -820,6 +830,8 @@ public class HotSwanV2Server(
      * caused it rather than the user's next save.
      */
     val restartReason: String = "",
+    /** Compositions this process held when the settle ended ([RecomposerInvalidator.compositionCount]); `-1` = unread. */
+    val compositions: Int = -1,
   )
 
   /**
@@ -1306,6 +1318,9 @@ public class HotSwanV2Server(
                 sessionId = sessionId,
                 packageName = appIdentity,
                 hotswanVersion = Version.LIBRARY_VERSION,
+                processName = processName,
+                uiProcesses = uiProcesses,
+                pid = processId,
               ),
             ),
           )
@@ -1714,6 +1729,10 @@ public class HotSwanV2Server(
       // The classes behind `appliedCount`'s shortfall: refused because ART already resolves them.
       // See `Messages.Ok.refusedClasses`.
       val refusedClasses = LinkedHashSet<String>()
+      // Edited classes nothing the app runs can reach, and those of them this process already reported at the same
+      // bytes. See `Messages.Ok.notReloadableClasses`.
+      val notReloadableClasses = LinkedHashSet<String>()
+      val notReloadableSeenClasses = LinkedHashSet<String>()
       // Every method whose code this push changed: the code tokens to bump ([CodeInvalidationSignal]).
       val changedCode = LinkedHashSet<CodeKey>()
       val firstInterpretedClasses = LinkedHashSet<String>()
@@ -1760,6 +1779,11 @@ public class HotSwanV2Server(
         if (delta.installed) {
           reloadedCount += 1
           appliedCount += 1
+        } else if (delta.notReloadable) {
+          // Not a refusal: the pusher must neither record these bytes as delivered nor memoize them as refused, or
+          // the next push would skip the class and a restart would never be asked for.
+          notReloadableClasses += internalName
+          if (delta.notReloadableSeen) notReloadableSeenClasses += internalName
         } else if (!delta.heldAlready) {
           // ...and name it: the pusher's delivered-class ledger is keyed by name, so without this
           // the refused class's fingerprint would be promoted as delivered and the edit never
@@ -2321,6 +2345,14 @@ public class HotSwanV2Server(
             }
           }.onFailure { HotLog.w(TAG, "post-reload schema-change check failed: ${it.message}") }
         }
+        val settleCompositions = RecomposerInvalidator.compositionCount(classLoader)
+        if (settleCompositions == 0) {
+          HotLog.w(
+            TAG,
+            "settle: this process${processName.takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()} holds no " +
+              "composition, so this reload is installed but cannot be on screen",
+          )
+        }
         // Publish what this settle found, so the pusher can ask instead of guessing. After
         // everything the verdict reads, so a waiter never sees a half-built one; `publishSettle`
         // cannot throw.
@@ -2334,6 +2366,7 @@ public class HotSwanV2Server(
             invalidationError = ownInvalidationFailure.get(),
             // `restartReason` is filled in by [publishSettle], an invariant of publishing any
             // settle.
+            compositions = settleCompositions,
           ),
         )
         // How many native cache and state slots the recompose discarded, for diagnostics. After the
@@ -2439,6 +2472,8 @@ public class HotSwanV2Server(
         // are not fed to [refusalNote], whose sentence describes the already-loaded cause; the
         // decline and held-back notes say why.
         refusedClasses = (refusedClasses + withheldLambdaClasses + heldBackClasses).toList(),
+        notReloadableClasses = notReloadableClasses.toList(),
+        notReloadableSeenClasses = notReloadableSeenClasses.toList(),
         // The two unkeyed change signals, counts only (see `Messages.Ok.keylessBodyChangedCount`),
         // so a reload that changed only a `lambda$N$M` body or a top-level `val` is not reported as
         // changing nothing.
@@ -2709,6 +2744,7 @@ public class HotSwanV2Server(
       // whether this process runs on a half-applied node tree, and the demand is idempotent
       // (peeked), so repeating it costs at most a duplicate line.
       restartReason = record.restartReason,
+      compositions = record.compositions,
     )
   }
 
@@ -2795,6 +2831,7 @@ public class HotSwanV2Server(
               invalidationError = ownFailure.get(),
               literalKeysPatched = patchedKeys.size,
               literalKeysObserved = hit,
+              compositions = RecomposerInvalidator.compositionCount(classLoader),
             ),
           )
         }

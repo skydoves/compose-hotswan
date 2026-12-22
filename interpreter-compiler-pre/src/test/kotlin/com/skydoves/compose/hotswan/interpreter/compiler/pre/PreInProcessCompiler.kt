@@ -22,6 +22,7 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.cli.common.config.addKotlinSourceRoot
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSourceLocation
+import org.jetbrains.kotlin.cli.common.messages.GroupingMessageCollector
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.cli.create
 import org.jetbrains.kotlin.cli.jvm.config.addJvmClasspathRoots
@@ -132,13 +133,15 @@ internal object PreInProcessCompiler {
     crossModuleExitRegistrars: List<String> = emptyList(),
     /** Run the Android/JVM typed-state pass ([RememberSaveableTypedStateExtension]) before the capture. */
     typedSaveable: Boolean = false,
+    /** `-Werror`, through kotlinc's own [GroupingMessageCollector], the collector the CLI applies it with. */
+    allWarningsAsErrors: Boolean = false,
   ): Result {
     val srcDir = File(workDir, "src").apply { mkdirs() }
     val outDir = File(workDir, "classes").apply { mkdirs() }
     val srcFiles = sources.map { (name, text) -> File(srcDir, name).apply { writeText(text) } }
 
     val messages = mutableListOf<String>()
-    val collector = object : MessageCollector {
+    val recorder = object : MessageCollector {
       override fun clear() {}
       override fun hasErrors(): Boolean = messages.any { it.startsWith("ERROR:") }
       override fun report(
@@ -149,6 +152,9 @@ internal object PreInProcessCompiler {
         messages += "${severity.name}: $message"
       }
     }
+    // Only under -Werror: the grouping collector also reorders messages and drops warnings from a failed compile.
+    val werror = if (allWarningsAsErrors) GroupingMessageCollector(recorder, true, false) else null
+    val collector: MessageCollector = werror ?: recorder
 
     val callees = mutableListOf<String>()
     val inputsShapes = mutableMapOf<String, InputsShape>()
@@ -183,7 +189,10 @@ internal object PreInProcessCompiler {
         }.toTypedArray(),
       )
 
-      val ok = compileForTest(configuration, disposable)
+      val compiled = compileForTest(configuration, disposable)
+      // kotlinc reports "warnings found and -Werror specified" and fails the compile on flush, as the CLI does.
+      werror?.flush()
+      val ok = compiled && werror?.hasErrors() != true
       check(srcFiles.isNotEmpty())
       return Result(
         if (ok) 0 else 1,

@@ -19,6 +19,7 @@ import com.skydoves.compose.hotswan.interpreter.compiler.gradle.asm.ClassFileAsm
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.CompileClasspath
 import org.gradle.api.tasks.Input
@@ -61,6 +62,17 @@ import java.util.zip.ZipFile
  * The consumer's compiled `.class` files are never overwritten. `HotswanClassTransformTask` substitutes the
  * rewritten classes into the APK (`AndroidVariantWiring`), so a coroutine in non-composable code is an ART object
  * that resumes through the interpreter.
+ *
+ * With [localClassShimsEnabled] (off by default; see there) it does the same for the anonymous and local classes
+ * outside a rewritten function ([ClassFileAsmUtils.enclosingMethodOf]): those in constructors, property initializers
+ * and `init {}` blocks, in coroutine bodies and in the functions HotSwan leaves compiled, including every class the
+ * bytecode inliner copies out of an inline function there (`Vm$special$$inlined$map$1$2`, the `FlowCollector` whose
+ * `emit` runs a `Flow.map { }` lambda). No IR pass sees those classes, kotlinx.coroutines and other compiled code call them, and
+ * without a dispatch entry an edit inside one never ran while the reload read as applied (#95). Each
+ * method ([ClassFileAsmUtils.localClassRewriteTargets]) becomes a guarded stub over its compiled twin, and the
+ * original ships beside the coroutine originals so the baseline holds it. Only with compiled twins, so a process with
+ * no dispatcher (a unit test, Compose Preview, an Application before it is published) runs exactly what kotlinc
+ * compiled. A coroutine class is the coroutine family's alone, so no class is rewritten twice.
  */
 @DisableCachingByDefault(because = "Outputs are copies of the module's coroutine classes and incremental runs reprocess only changed ones; not made cacheable yet")
 public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
@@ -99,8 +111,29 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
   @get:CompileClasspath
   public abstract val compileClasspath: ConfigurableFileCollection
 
+  /**
+   * Also give the anonymous and local classes outside rewritten functions a dispatch entry (see the class KDoc). Off
+   * unless `-Photswan.localClassShims=true`; off, they run as compiled and an edit inside one is reported as not hot
+   * reloadable. Not on by default because nothing yet checks that the compiled code creating these classes is still the
+   * installed one: an edit there (a mapped flow added above another renumbers the inliner's classes, a lambda that
+   * starts capturing a property gives its class another constructor) leaves the app's objects built for the old
+   * classes while the reload swaps in the new bodies by name. Off on a JVM compilation, where no transform puts the
+   * shims in the app. Never without [keepCompiledBodies].
+   */
+  @get:Input
+  public abstract val localClassShimsEnabled: Property<Boolean>
+
+  /**
+   * The module's `hotSwanCompiler { exclude(...) }` patterns. A local class inside an excluded class, or inside a class
+   * or function marked `@HotPathArt`, keeps running as compiled, like the class around it.
+   */
+  @get:Input
+  public abstract val excludePatterns: ListProperty<String>
+
   init {
     keepCompiledBodies.convention(true)
+    localClassShimsEnabled.convention(false)
+    excludePatterns.convention(emptyList())
   }
 
   /**
@@ -150,11 +183,16 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
 
       var rewrittenCount = 0
       var templateCount = 0
+      var localCount = 0
       val roots = sourceRoots()
+      val userPackages = lazy { siblingPackages(roots) }
       sourceClassDirs.asFileTree.files.forEach { f ->
         if (!f.isFile || !f.name.endsWith(".class")) return@forEach
         val originalBytes = f.readBytes()
-        if (!ClassFileAsmUtils.isCoroutineImplSubclass(originalBytes)) return@forEach
+        if (!ClassFileAsmUtils.isCoroutineImplSubclass(originalBytes)) {
+          if (emitLocalClass(originalBytes, originalsDir, rewrittenDir, roots, userPackages) { keepCompiled }) localCount += 1
+          return@forEach
+        }
         if (isCompiledFallback(originalBytes)) return@forEach
         if (isInlineTemplate(originalBytes)) {
           templateCount += 1
@@ -165,10 +203,12 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
       // No `project.*` access here: it breaks the configuration cache at execution time.
       logger.lifecycle(
         "[HotSwan v2] rewrote $rewrittenCount coroutine-impl subclass(es) " +
-          "(invokeSuspend + create/invoke) → $rewrittenDir; originals → $originalsDir; " +
-          "left $templateCount inline-function template(s) native" +
-          (if (keepCompiledAnswer.isInitialized()) "; ${keptCompiledNote(keepCompiled)}" else "") + ".",
+          "(invokeSuspend + create/invoke) and $localCount anonymous or local class(es) → $rewrittenDir; " +
+          "originals → $originalsDir; left $templateCount inline-function template(s) native" +
+          (if (keepCompiledAnswer.isInitialized()) "; ${keptCompiledNote(keepCompiled)}" else "") +
+          (localClassNote(keepCompiledAnswer)?.let { "; $it" } ?: "") + ".",
       )
+      logLocalClassesOff()
       return
     }
 
@@ -177,10 +217,18 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
     // removed, leaves no orphan), then re-emit it if it still qualifies. `normalizedPath` locates the file to
     // delete; the write still keys off `ClassReader(bytes).className`, as on the full path.
     var rewrittenCount = 0
+    var localCount = 0
     val roots = sourceRoots()
+    val userPackages = lazy { siblingPackages(roots) }
+    val changed = HashSet<String>()
+    // A local class's eligibility also reads the classes around it (`@HotPathArt` on one of them), which can change
+    // while the local class does not, so every local class under a changed top-level class is decided again below.
+    val touchedTopLevel = HashSet<String>()
     inputChanges.getFileChanges(sourceClassDirs).forEach { change ->
       val relPath = change.normalizedPath
       if (!relPath.endsWith(".class")) return@forEach
+      changed += relPath
+      touchedTopLevel += topLevelOf(relPath.removeSuffix(".class"))
       // Delete first: a removed input, or one that no longer compiles to a coroutine subclass, must not leave an
       // orphaned shim or original in the verified directory.
       File(originalsDir, relPath).delete()
@@ -189,17 +237,155 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
       val f = change.file
       if (!f.isFile) return@forEach
       val originalBytes = f.readBytes()
-      if (!ClassFileAsmUtils.isCoroutineImplSubclass(originalBytes)) return@forEach
+      if (!ClassFileAsmUtils.isCoroutineImplSubclass(originalBytes)) {
+        if (emitLocalClass(originalBytes, originalsDir, rewrittenDir, roots, userPackages) { keepCompiled }) localCount += 1
+        return@forEach
+      }
       if (isCompiledFallback(originalBytes)) return@forEach
       if (isInlineTemplate(originalBytes)) return@forEach
       if (emitClass(originalBytes, originalsDir, rewrittenDir, roots, keepCompiled)) rewrittenCount += 1
     }
+    for (root in roots) {
+      for (top in touchedTopLevel) {
+        val dir = File(root, top.substringBeforeLast('/', "")).takeIf { it.isDirectory } ?: continue
+        val simple = top.substringAfterLast('/')
+        dir.listFiles { f -> f.isFile && f.name.startsWith("$simple$") && f.name.endsWith(".class") }?.forEach { f ->
+          val relPath = f.relativeTo(root).invariantSeparatorsPath
+          if (relPath in changed) return@forEach
+          val bytes = f.readBytes()
+          if (ClassFileAsmUtils.isCoroutineImplSubclass(bytes)) return@forEach
+          File(originalsDir, relPath).delete()
+          File(rewrittenDir, relPath).delete()
+          if (emitLocalClass(bytes, originalsDir, rewrittenDir, roots, userPackages) { keepCompiled }) localCount += 1
+        }
+      }
+    }
     logger.lifecycle(
       "[HotSwan v2] [incremental]: re-rewrote $rewrittenCount changed " +
-        "coroutine-impl subclass(es) (invokeSuspend + create/invoke) → $rewrittenDir; " +
-        "originals → $originalsDir" + (if (keepCompiledAnswer.isInitialized()) "; ${keptCompiledNote(keepCompiled)}" else "") + ".",
+        "coroutine-impl subclass(es) (invokeSuspend + create/invoke) and $localCount anonymous or local class(es) → " +
+        "$rewrittenDir; originals → $originalsDir" +
+        (if (keepCompiledAnswer.isInitialized()) "; ${keptCompiledNote(keepCompiled)}" else "") +
+        (localClassNote(keepCompiledAnswer)?.let { "; $it" } ?: "") + ".",
+    )
+    logLocalClassesOff()
+  }
+
+  /** Why the anonymous and local classes asked for a dispatch entry got none, or `null`. */
+  private fun localClassNote(keepCompiled: Lazy<Boolean>): String? = when {
+    localClassShimsEnabled.get() && keepCompiled.isInitialized() && !keepCompiled.value ->
+      "anonymous and local classes run as compiled: their stubs need the compiled bodies the shims did not keep"
+    else -> null
+  }
+
+  /**
+   * The default state, at `--info` only: the lifecycle log of every Android build must not advertise a switch whose
+   * own documentation ([localClassShimsEnabled]) says it can crash the app.
+   */
+  private fun logLocalClassesOff() {
+    if (localClassShimsEnabled.get()) return
+    logger.info(
+      "[HotSwan v2] anonymous and local classes run as compiled, so an edit inside one is reported as not hot " +
+        "reloadable. -Photswan.localClassShims=true gives them a dispatch entry on Android, unsafe for an edit that " +
+        "changes the code creating them (see SuspendLambdaShimRewriteTask.localClassShimsEnabled).",
     )
   }
+
+  /**
+   * Emits the outputs of an anonymous or local class outside rewritten functions (see the class KDoc): the original to
+   * [originalsDir], so the baseline holds it, and the guarded stubs to [rewrittenDir]. `false` for any other class, and
+   * for every class with the switch off or without compiled twins ([keepCompiled], asked only for an eligible class):
+   * a bare stub would fail wherever no dispatcher serves the class.
+   */
+  private fun emitLocalClass(
+    bytes: ByteArray,
+    originalsDir: File,
+    rewrittenDir: File,
+    roots: List<File>,
+    userPackages: Lazy<Set<String>>,
+    keepCompiled: () -> Boolean,
+  ): Boolean {
+    if (!localClassShimsEnabled.get()) return false
+    val internalName = ClassReader(bytes).className
+    if (!isLocalClassEligible(internalName, bytes, roots, userPackages)) return false
+    val targets = ClassFileAsmUtils.localClassRewriteTargets(bytes)
+    if (targets.isEmpty() || !keepCompiled()) return false
+    val rewritten = ClassFileAsmUtils.rewriteMethodBodiesToDispatch(bytes, targets, keepCompiledBodies = true)
+    if (rewritten.contentEquals(bytes)) return false
+    originalsDir.resolve("$internalName.class").apply {
+      parentFile.mkdirs()
+      writeBytes(bytes)
+    }
+    rewrittenDir.resolve("$internalName.class").apply {
+      parentFile.mkdirs()
+      writeBytes(rewritten)
+    }
+    return true
+  }
+
+  /**
+   * Whether [internalName] is an anonymous or local class this task gives a dispatch entry: declared in this compile
+   * output outside a rewritten function and outside a compiled twin, not part of an inline function's template
+   * (#46), a sibling's copy or a `ComposableSingletons` holder (each has its own path), and not inside a
+   * class or function the user keeps compiled (`exclude(...)`, `@HotPathArt`). Only in a package that holds this
+   * module's rewritten code ([siblingPackages]), the packages whose classes a reload carries; a stub elsewhere would only
+   * ever run the installed body.
+   */
+  private fun isLocalClassEligible(
+    internalName: String,
+    bytes: ByteArray,
+    roots: List<File>,
+    userPackages: Lazy<Set<String>>,
+  ): Boolean {
+    if ("ComposableSingletons$" in internalName) return false
+    if (ClassFileAsmUtils.userEquivalentOfInterpClass(internalName) != null) return false
+    if (ClassFileAsmUtils.isCompiledFallbackClass(internalName)) return false
+    var enclosing = ClassFileAsmUtils.enclosingMethodOf(bytes) ?: return false
+    if (internalName.substringBeforeLast('/', "") !in userPackages.value) return false
+    if (isInlineTemplate(bytes)) return false
+    if (ClassFileAsmUtils.carriesHotPathArt(bytes)) return false
+    var outerName: String
+    var hops = 0
+    while (true) {
+      outerName = enclosing.owner
+      if (enclosing.name?.let(ClassFileAsmUtils::isCompiledFallbackMethod) == true) return false
+      if (ClassFileAsmUtils.isCompiledFallbackClass(outerName) || ClassFileAsmUtils.userEquivalentOfInterpClass(outerName) != null) return false
+      val outer = readClass(roots, outerName) ?: return false
+      if (ClassFileAsmUtils.carriesHotPathArt(outer, enclosing.name, enclosing.descriptor)) return false
+      enclosing = ClassFileAsmUtils.enclosingMethodOf(outer) ?: break
+      if (++hops > MAX_ENCLOSING_DEPTH) return false
+    }
+    // [outerName] is a top-level or named nested class. It and every named class around it can carry `@HotPathArt` or
+    // match `exclude(...)`, which the compiler reads per class under its dotted name (`com.a.Outer.Inner`).
+    val excludes = excludePatterns.get()
+    var named = outerName
+    while (true) {
+      if (named != outerName && ClassFileAsmUtils.carriesHotPathArt(readClass(roots, named) ?: return false)) return false
+      if (matchesAnyExcludePattern(named.replace('/', '.').replace('$', '.'), excludes)) return false
+      val cut = named.lastIndexOf('$')
+      if (cut <= named.lastIndexOf('/')) return true
+      named = named.substring(0, cut)
+    }
+  }
+
+  /**
+   * The packages (internal form, `""` for the root package) holding a genuine `_INTERP` sibling: the packages whose
+   * classes `BytecodeExtractorTask` ships to a reload, so a framework or shaded package never qualifies.
+   */
+  private fun siblingPackages(roots: List<File>): Set<String> {
+    val suffix = ClassFileAsmUtils.INTERP_SUFFIX + ".class"
+    val out = HashSet<String>()
+    for (root in roots) {
+      root.walkTopDown().filter { it.isFile && it.name.endsWith(suffix) }.forEach { sibling ->
+        if (File(sibling.parentFile, sibling.name.removeSuffix(suffix) + ".class").isFile) {
+          out += sibling.parentFile.relativeTo(root).invariantSeparatorsPath
+        }
+      }
+    }
+    return out
+  }
+
+  private fun readClass(roots: List<File>, internalName: String): ByteArray? =
+    roots.firstNotNullOfOrNull { File(it, "$internalName.class").takeIf(File::isFile)?.readBytes() }
 
   /** Says whether the shims kept their compiled bodies, and why not when they did not. */
   private fun keptCompiledNote(keepCompiled: Boolean): String = when {
@@ -285,6 +471,33 @@ public abstract class SuspendLambdaShimRewriteTask : DefaultTask() {
   }
 
   internal companion object {
+    /** How many enclosing classes [isLocalClassEligible] walks before it gives up on a class. */
+    private const val MAX_ENCLOSING_DEPTH: Int = 64
+
+    /** `pkg/Outer$Inner$1` to `pkg/Outer`, the top-level class a nested or local class is declared in. */
+    internal fun topLevelOf(internalName: String): String {
+      val slash = internalName.lastIndexOf('/')
+      val dollar = internalName.indexOf('$', slash + 1)
+      return if (dollar < 0) internalName else internalName.substring(0, dollar)
+    }
+
+    /**
+     * Whether [fqn] matches one of [patterns], with the grammar of `hotSwanCompiler { exclude(...) }`: a trailing `.**`
+     * matches every name below the prefix, a trailing `.*` one segment, anything else exactly. A copy of
+     * `ClassSplitter.matchesPattern` in the compiler plugin, which decides what those patterns exclude there; change the
+     * two together.
+     */
+    internal fun matchesAnyExcludePattern(fqn: String, patterns: List<String>): Boolean = patterns.any { pattern ->
+      when {
+        pattern.endsWith(".**") -> fqn.startsWith(pattern.removeSuffix("**"))
+        pattern.endsWith(".*") -> {
+          val prefix = pattern.removeSuffix("*")
+          fqn.startsWith(prefix) && '.' !in fqn.substring(prefix.length)
+        }
+        else -> fqn == pattern
+      }
+    }
+
     /**
      * Whether the `Interpreter` on [classpath] declares `dispatchReady`, which every guard calls; `true` when no
      * `Interpreter` is there to ask (see [compileClasspath]). Also asked by [HotswanClassTransformTask] for the hoisted

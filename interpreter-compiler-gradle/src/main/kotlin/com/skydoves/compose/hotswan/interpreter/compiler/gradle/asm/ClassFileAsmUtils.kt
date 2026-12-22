@@ -1140,6 +1140,113 @@ internal object ClassFileAsmUtils {
     return targets
   }
 
+  /**
+   * Where the class in [bytes] is declared when it is an anonymous or local class: the owner, name and descriptor of its
+   * JVM `EnclosingMethod` attribute (name and descriptor `null` for a class in a field initializer), or `null` for any
+   * other class. kotlinc writes the attribute for every anonymous object, SAM-converted lambda class, local class and
+   * class the bytecode inliner copies out of an inline function (`Vm$special$$inlined$map$1$2`). Header-only parse.
+   */
+  fun enclosingMethodOf(bytes: ByteArray): EnclosingMethod? {
+    var found: EnclosingMethod? = null
+    ClassReader(bytes).accept(
+      object : ClassVisitor(Opcodes.ASM9) {
+        override fun visitOuterClass(owner: String, name: String?, descriptor: String?) {
+          found = EnclosingMethod(owner, name, descriptor)
+        }
+      },
+      ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES,
+    )
+    return found
+  }
+
+  /** A JVM `EnclosingMethod` attribute; see [enclosingMethodOf]. */
+  data class EnclosingMethod(val owner: String, val name: String?, val descriptor: String?)
+
+  /**
+   * The `name + desc` of every method of the anonymous or local class in [bytes] that the local-class shim rewrites
+   * into a guarded `Interpreter.dispatch` stub ([rewriteMethodBodiesToDispatch]): every method with a body except
+   * constructors and the static initializer, which the code creating the class runs, and bridges, which only forward
+   * to a rewritten method. A lambda body the class compiles to a private static method is a target too, since
+   * `invokedynamic` calls it directly. A method using a monitor ([usesMonitors]) or marked `@HotPathArt` stays
+   * compiled. Empty for a class that already dispatches ([alreadyDispatches]), so the rewrite can never wrap a stub
+   * twice.
+   */
+  fun localClassRewriteTargets(bytes: ByteArray): Set<String> {
+    val cn = ClassNode()
+    ClassReader(bytes).accept(cn, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+    if (alreadyDispatches(cn)) return emptySet()
+    return cn.methods.filter(::isLocalClassRewriteTarget).mapTo(LinkedHashSet()) { it.name + it.desc }
+  }
+
+  /**
+   * The per-method half of [localClassRewriteTargets]. The shim gate applies it to the rewritten class too: a stub's
+   * body is the guard, which uses no monitor, so a method this leaves out there is one the rewrite left compiled.
+   */
+  fun isLocalClassRewriteTarget(mn: org.objectweb.asm.tree.MethodNode): Boolean =
+    (mn.access and (Opcodes.ACC_ABSTRACT or Opcodes.ACC_NATIVE or Opcodes.ACC_BRIDGE)) == 0 &&
+      mn.name != "<init>" && mn.name != "<clinit>" && !isCompiledFallbackMethod(mn.name) && !usesMonitors(mn) &&
+      (mn.invisibleAnnotations.orEmpty() + mn.visibleAnnotations.orEmpty()).none { it.desc == HOT_PATH_ART_DESCRIPTOR }
+
+  /**
+   * Whether [mn] enters a monitor or waits on or notifies one. The interpreter keeps its own locks for `synchronized`
+   * rather than the object's monitor, so an interpreted `lock.notifyAll()` inside `synchronized(lock)` throws
+   * `IllegalMonitorStateException`, and compiled and interpreted code locking one object no longer exclude each other.
+   * Such a method stays compiled.
+   */
+  private fun usesMonitors(mn: org.objectweb.asm.tree.MethodNode): Boolean = mn.instructions.any { insn ->
+    insn.opcode == Opcodes.MONITORENTER || insn.opcode == Opcodes.MONITOREXIT ||
+      (insn is MethodInsnNode && insn.name + insn.desc in OBJECT_MONITOR_METHODS)
+  }
+
+  private val OBJECT_MONITOR_METHODS = setOf("wait()V", "wait(J)V", "wait(JI)V", "notify()V", "notifyAll()V")
+
+  /**
+   * `true` when a method of [bytes] is already a dispatch stub or a compiled twin: it calls `Interpreter.dispatch` or
+   * `Interpreter.dispatchReady`, or its name carries the twin's mark. Other `Interpreter` calls do not count: the
+   * compiler plugin wraps the literals of user code in `Interpreter.literal*`, inside these classes too.
+   */
+  fun alreadyDispatches(bytes: ByteArray): Boolean =
+    alreadyDispatches(ClassNode().also { ClassReader(bytes).accept(it, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES) })
+
+  private fun alreadyDispatches(cn: ClassNode): Boolean = cn.methods.any { mn ->
+    isCompiledFallbackMethod(mn.name) ||
+      mn.instructions.any { it is MethodInsnNode && it.owner == INTERPRETER_OWNER && (it.name == "dispatch" || it.name == "dispatchReady") }
+  }
+
+  /** `true` when [bytes] carry `@HotPathArt` on the class, or on its method [name] + [descriptor] when given. */
+  fun carriesHotPathArt(bytes: ByteArray, name: String? = null, descriptor: String? = null): Boolean {
+    var marked = false
+    ClassReader(bytes).accept(
+      object : ClassVisitor(Opcodes.ASM9) {
+        override fun visitAnnotation(desc: String, visible: Boolean): AnnotationVisitor? {
+          if (desc == HOT_PATH_ART_DESCRIPTOR) marked = true
+          return null
+        }
+
+        override fun visitMethod(
+          access: Int,
+          methodName: String,
+          methodDescriptor: String,
+          signature: String?,
+          exceptions: Array<out String>?,
+        ): org.objectweb.asm.MethodVisitor? {
+          if (name == null || methodName != name || methodDescriptor != descriptor) return null
+          return object : org.objectweb.asm.MethodVisitor(Opcodes.ASM9) {
+            override fun visitAnnotation(desc: String, visible: Boolean): AnnotationVisitor? {
+              if (desc == HOT_PATH_ART_DESCRIPTOR) marked = true
+              return null
+            }
+          }
+        }
+      },
+      ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES,
+    )
+    return marked
+  }
+
+  /** The runtime's `@HotPathArt`, which keeps a class or function out of the interpreter. Binary retention. */
+  private const val HOT_PATH_ART_DESCRIPTOR = "Lcom/skydoves/compose/hotswan/interpreter/runtime/HotPathArt;"
+
   /** Internal name of the runtime's `Interpreter` Kotlin `object`. */
   internal const val INTERPRETER_OWNER = "com/skydoves/compose/hotswan/interpreter/runtime/Interpreter"
 

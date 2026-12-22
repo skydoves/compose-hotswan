@@ -50,8 +50,8 @@ public final class com/skydoves/compose/hotswan/interpreter/runtime/ClassTable {
 }
 
 public final class com/skydoves/compose/hotswan/interpreter/runtime/ClassTable$ComposableKeyDelta {
-	public fun <init> (Ljava/util/List;Ljava/util/List;Ljava/util/Map;Ljava/util/Set;Ljava/util/Set;ZLjava/util/List;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ZZZ)V
-	public synthetic fun <init> (Ljava/util/List;Ljava/util/List;Ljava/util/Map;Ljava/util/Set;Ljava/util/Set;ZLjava/util/List;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ZZZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/util/List;Ljava/util/List;Ljava/util/Map;Ljava/util/Set;Ljava/util/Set;ZLjava/util/List;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ZZZZZ)V
+	public synthetic fun <init> (Ljava/util/List;Ljava/util/List;Ljava/util/Map;Ljava/util/Set;Ljava/util/Set;ZLjava/util/List;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ZZZZZILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/util/List;
 	public final fun component10 ()Ljava/util/Set;
 	public final fun component11 ()Ljava/util/Set;
@@ -60,6 +60,8 @@ public final class com/skydoves/compose/hotswan/interpreter/runtime/ClassTable$C
 	public final fun component14 ()Z
 	public final fun component15 ()Z
 	public final fun component16 ()Z
+	public final fun component17 ()Z
+	public final fun component18 ()Z
 	public final fun component2 ()Ljava/util/List;
 	public final fun component3 ()Ljava/util/Map;
 	public final fun component4 ()Ljava/util/Set;
@@ -68,8 +70,8 @@ public final class com/skydoves/compose/hotswan/interpreter/runtime/ClassTable$C
 	public final fun component7 ()Ljava/util/List;
 	public final fun component8 ()Ljava/util/List;
 	public final fun component9 ()Ljava/util/Set;
-	public final fun copy (Ljava/util/List;Ljava/util/List;Ljava/util/Map;Ljava/util/Set;Ljava/util/Set;ZLjava/util/List;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ZZZ)Lcom/skydoves/compose/hotswan/interpreter/runtime/ClassTable$ComposableKeyDelta;
-	public static synthetic fun copy$default (Lcom/skydoves/compose/hotswan/interpreter/runtime/ClassTable$ComposableKeyDelta;Ljava/util/List;Ljava/util/List;Ljava/util/Map;Ljava/util/Set;Ljava/util/Set;ZLjava/util/List;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ZZZILjava/lang/Object;)Lcom/skydoves/compose/hotswan/interpreter/runtime/ClassTable$ComposableKeyDelta;
+	public final fun copy (Ljava/util/List;Ljava/util/List;Ljava/util/Map;Ljava/util/Set;Ljava/util/Set;ZLjava/util/List;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ZZZZZ)Lcom/skydoves/compose/hotswan/interpreter/runtime/ClassTable$ComposableKeyDelta;
+	public static synthetic fun copy$default (Lcom/skydoves/compose/hotswan/interpreter/runtime/ClassTable$ComposableKeyDelta;Ljava/util/List;Ljava/util/List;Ljava/util/Map;Ljava/util/Set;Ljava/util/Set;ZLjava/util/List;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;Ljava/util/Set;ZZZZZILjava/lang/Object;)Lcom/skydoves/compose/hotswan/interpreter/runtime/ClassTable$ComposableKeyDelta;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getBodyChangedKeys ()Ljava/util/List;
 	public final fun getChangedCacheOrdinals ()Ljava/util/Map;
@@ -83,6 +85,8 @@ public final class com/skydoves/compose/hotswan/interpreter/runtime/ClassTable$C
 	public final fun getHeldAlready ()Z
 	public final fun getInstalled ()Z
 	public final fun getKeylessBodyChangedClasses ()Ljava/util/Set;
+	public final fun getNotReloadable ()Z
+	public final fun getNotReloadableSeen ()Z
 	public final fun getReconciledMethods ()Ljava/util/List;
 	public final fun getStaticInitChangedClasses ()Ljava/util/Set;
 	public final fun getStructuralKeys ()Ljava/util/List;
@@ -170,8 +174,8 @@ public abstract interface annotation class com/skydoves/compose/hotswan/interpre
 }
 
 public final class com/skydoves/compose/hotswan/interpreter/runtime/HotSwanV2Server {
-	public fun <init> (Lcom/skydoves/compose/hotswan/interpreter/runtime/InterpreterDispatcher;Ljava/lang/ClassLoader;IILcom/skydoves/compose/hotswan/interpreter/runtime/PortFilePersistence;Lcom/skydoves/compose/hotswan/interpreter/runtime/MainThreadExecutor;Lkotlin/jvm/functions/Function1;Ljava/lang/String;ZLkotlin/jvm/functions/Function0;)V
-	public synthetic fun <init> (Lcom/skydoves/compose/hotswan/interpreter/runtime/InterpreterDispatcher;Ljava/lang/ClassLoader;IILcom/skydoves/compose/hotswan/interpreter/runtime/PortFilePersistence;Lcom/skydoves/compose/hotswan/interpreter/runtime/MainThreadExecutor;Lkotlin/jvm/functions/Function1;Ljava/lang/String;ZLkotlin/jvm/functions/Function0;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Lcom/skydoves/compose/hotswan/interpreter/runtime/InterpreterDispatcher;Ljava/lang/ClassLoader;IILcom/skydoves/compose/hotswan/interpreter/runtime/PortFilePersistence;Lcom/skydoves/compose/hotswan/interpreter/runtime/MainThreadExecutor;Lkotlin/jvm/functions/Function1;Ljava/lang/String;ZLkotlin/jvm/functions/Function0;Ljava/lang/String;Ljava/util/List;I)V
+	public synthetic fun <init> (Lcom/skydoves/compose/hotswan/interpreter/runtime/InterpreterDispatcher;Ljava/lang/ClassLoader;IILcom/skydoves/compose/hotswan/interpreter/runtime/PortFilePersistence;Lcom/skydoves/compose/hotswan/interpreter/runtime/MainThreadExecutor;Lkotlin/jvm/functions/Function1;Ljava/lang/String;ZLkotlin/jvm/functions/Function0;Ljava/lang/String;Ljava/util/List;IILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun start ()V
 }
 
@@ -203,9 +207,11 @@ public final class com/skydoves/compose/hotswan/interpreter/runtime/InterpretedC
 public final class com/skydoves/compose/hotswan/interpreter/runtime/Interpreter {
 	public static final field INSTANCE Lcom/skydoves/compose/hotswan/interpreter/runtime/Interpreter;
 	public static final fun boxValueClass (Ljava/lang/Object;Lkotlin/reflect/KClass;)Ljava/lang/Object;
+	public static final fun declineThisProcess (Ljava/lang/String;)V
 	public static final fun dispatch (Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;
 	public static final fun dispatchReady (Ljava/lang/String;)Z
 	public final fun getActive ()Lcom/skydoves/compose/hotswan/interpreter/runtime/InterpreterDispatcher;
+	public final fun getRunsOnArt ()Z
 	public static final fun literalBoolean (Ljava/lang/String;Z)Z
 	public static final fun literalChar (Ljava/lang/String;C)C
 	public static final fun literalDouble (Ljava/lang/String;D)D

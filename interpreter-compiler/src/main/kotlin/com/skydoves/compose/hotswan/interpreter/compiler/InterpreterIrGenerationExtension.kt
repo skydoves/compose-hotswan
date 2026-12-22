@@ -219,7 +219,7 @@ public class InterpreterIrGenerationExtension(
       if (r.unknownKinds.isNotEmpty()) {
         runCatching {
           messageCollector.report(
-            CompilerMessageSeverity.WARNING,
+            CompilerMessageSeverity.FIXED_WARNING,
             "[HotSwan v2] group-key anchors of a kind this compiler plugin does not know (${r.unknownKinds}): the HotSwan " +
               "compiler plugins on this compile are of different versions (a partial publish or an edited plugin " +
               "classpath), so a reload can read a composable's slots off. Resolve `interpreter-compiler` and " +
@@ -378,9 +378,10 @@ public class InterpreterIrGenerationExtension(
           "[HotSwan v2] $keptCompiled rewritten method(s) keep their compiled body behind the dispatch guard",
         )
       } else if (splitter.compiledBodiesUnsupported()) {
-        // INFO, not a warning: under `allWarningsAsErrors` a warning fails the user's build (#27).
+        // A version skew the user must fix, so visible; `FIXED_WARNING` keeps `-Werror` from failing on it (#27,
+        // #93).
         messageCollector.report(
-          CompilerMessageSeverity.INFO,
+          CompilerMessageSeverity.FIXED_WARNING,
           "[HotSwan v2] the interpreter-runtime on this module's classpath has no Interpreter.dispatchReady " +
             "(older than this plugin), so rewritten methods stay dispatch-only and fail in Compose Preview. " +
             "Use the interpreter-runtime version that matches the HotSwan Gradle plugin.",
@@ -470,7 +471,7 @@ public class InterpreterIrGenerationExtension(
 
   /**
    * Reports the promotion result through the `MessageCollector`, never `System.out`: the Kotlin
-   * daemon swallows a compiler plugin's stdout. A refusal is a `STRONG_WARNING` naming the
+   * daemon swallows a compiler plugin's stdout. A refusal is a `FIXED_WARNING` naming the
    * collision, because it means every save takes the full reload; a successful promotion is `INFO`,
    * since it runs on every simulator build.
    *
@@ -491,7 +492,7 @@ public class InterpreterIrGenerationExtension(
     }
     runCatching {
       messageCollector.report(
-        if (promoted == null) CompilerMessageSeverity.STRONG_WARNING else CompilerMessageSeverity.INFO,
+        if (promoted == null) CompilerMessageSeverity.FIXED_WARNING else CompilerMessageSeverity.INFO,
         "[HotSwan v2] $message",
       )
     }
@@ -524,7 +525,7 @@ public class InterpreterIrGenerationExtension(
       // is the one case where the gates may trust stale data.
       runCatching {
         messageCollector.report(
-          CompilerMessageSeverity.STRONG_WARNING,
+          CompilerMessageSeverity.FIXED_WARNING,
           "[HotSwan v2] could not resolve a `${AdapterSubjectsManifestWriter.RELATIVE_PATH}` path for this " +
             "module (no source-file anchor and no class-output dir), so the reloadable-adapter SUBJECT " +
             "manifest was NOT refreshed. Any manifest an earlier build left is now STALE, and the iOS " +
@@ -541,7 +542,7 @@ public class InterpreterIrGenerationExtension(
       val cleared = runCatching { !outputFile.exists() || outputFile.delete() }.getOrDefault(false)
       runCatching {
         messageCollector.report(
-          CompilerMessageSeverity.STRONG_WARNING,
+          CompilerMessageSeverity.FIXED_WARNING,
           "[HotSwan v2] failed to write the reloadable-adapter SUBJECT manifest " +
             "(${e::class.simpleName}: ${e.message}) — " +
             if (cleared) {
@@ -616,9 +617,8 @@ public class InterpreterIrGenerationExtension(
    * JSON to `<module>/build/generated/hotswan-v2/skipped-patterns.json`. Also mirrors the records
    * into the test sink when present.
    *
-   * `INFO`, not a warning: a skip is a limitation of valid user code, and kotlinc's `-Werror` counts
-   * `WARNING` and `STRONG_WARNING` alike, so a warning failed every `allWarningsAsErrors` module with
-   * a generic function (#27). The IDE reads the refusal manifest instead.
+   * `INFO`, not a warning: a skip is a limitation of valid user code that a module with generic functions
+   * reports many times on every build (#27). The IDE reads the refusal manifest instead.
    *
    * The report loop and the JSON write are guarded separately: a diagnostic failure (such as a
    * read-only build dir) must never fail a build that otherwise succeeded.
@@ -643,7 +643,7 @@ public class InterpreterIrGenerationExtension(
       )
     }.onFailure {
       collector.report(
-        CompilerMessageSeverity.WARNING,
+        CompilerMessageSeverity.FIXED_WARNING,
         "[HotSwan v2] could not write skipped-patterns.json (${it.message}); " +
           "the ${records.size} per-class SKIPPED line(s) above (`--info`) remain authoritative.",
       )

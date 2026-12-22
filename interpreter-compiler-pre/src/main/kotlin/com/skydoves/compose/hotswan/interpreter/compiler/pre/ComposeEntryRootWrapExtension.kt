@@ -71,7 +71,7 @@ public class ComposeEntryRootWrapExtension(
       // One line for the whole batch: a large multi-module app can aggregate dozens.
       runCatching {
         messageCollector.report(
-          CompilerMessageSeverity.WARNING,
+          CompilerMessageSeverity.FIXED_WARNING,
           "[HotSwan v2] ${unresolvedCross.size} of ${requestedCross.size} cross-module EXIT registrar(s) " +
             "could not be resolved on this compile's classpath and were dropped: " +
             "${unresolvedCross.joinToString(", ")}. Those dependency modules' @Composable EXIT targets are " +

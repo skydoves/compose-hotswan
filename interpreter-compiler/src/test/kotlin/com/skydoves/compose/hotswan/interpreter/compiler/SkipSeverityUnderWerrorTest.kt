@@ -37,9 +37,11 @@ class SkipSeverityUnderWerrorTest {
 
   @get:Rule val tmp = TemporaryFolder()
 
+  /** The current runtime's surface, `dispatchReady` included, so the module under test is a healthy one. */
   private val interpreterStub = "Interpreter.kt" to """
     package com.skydoves.compose.hotswan.interpreter.runtime
     object Interpreter {
+      @JvmStatic fun dispatchReady(internalName: String): Boolean = false
       @JvmStatic fun dispatch(internalName: String, nameAndDesc: String, args: Array<Any?>): Any? = null
     }
   """
@@ -94,7 +96,7 @@ class SkipSeverityUnderWerrorTest {
     )
     assertTrue("reported at INFO: $skipped", skipped.all { it.startsWith("INFO: ") })
 
-    val warnings = r.messages.filter { "HotSwan" in it && (it.startsWith("WARNING") || it.startsWith("STRONG_WARNING")) }
+    val warnings = r.messages.filter { "HotSwan" in it && (it.startsWith("WARNING") || it.startsWith("STRONG_WARNING") || it.startsWith("FIXED_WARNING")) }
     assertEquals("a healthy module emits no HotSwan warning", emptyList<String>(), warnings)
   }
 }

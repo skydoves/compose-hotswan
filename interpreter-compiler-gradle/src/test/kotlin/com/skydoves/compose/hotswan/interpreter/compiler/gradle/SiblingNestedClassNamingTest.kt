@@ -15,6 +15,7 @@
  */
 package com.skydoves.compose.hotswan.interpreter.compiler.gradle
 
+import com.skydoves.compose.hotswan.interpreter.compiler.gradle.asm.ClassFileAsmUtils
 import org.gradle.api.file.FileCollection
 import org.gradle.api.file.FileSystemLocation
 import org.gradle.api.file.FileType
@@ -320,6 +321,8 @@ class SiblingNestedClassNamingTest {
       .tasks.register("shimUnderTest", SuspendLambdaShimRewriteTask::class.java).get().apply {
         sourceClassDirs.from(d.compiled)
         shimRewriteEnabled.set(true)
+        // Opted in, so the shared directories also hold the local-class family this test pins apart.
+        localClassShimsEnabled.set(true)
         originalsOutputDir.set(d.originals)
         rewrittenOutputDir.set(d.shims)
       }
@@ -457,16 +460,31 @@ class SiblingNestedClassNamingTest {
   @Test fun `the coroutine originals carry only the owners' own coroutine classes`() {
     // A sibling-derived coroutine class never reaches the DEX (the transform strips it before the shim substitution),
     // and its raw bytes name `Owner_INTERP`, so its original serves nothing on the device.
-    assertEquals(setOf("$OWNER\$m\$1", "$OWNER_KT\$f\$1"), pipeline().coroutineOriginals.keys)
+    assertEquals(setOf("$OWNER\$m\$1", "$OWNER_KT\$f\$1"), coroutineOnly(pipeline().coroutineOriginals).keys)
   }
 
   @Test fun `the shim rewrite still covers every coroutine class, the sibling-derived ones included`() {
     // VerifySuspendShimRewriteTask counts these shims, so the sibling-derived ones must be among them.
     assertEquals(
       setOf("$OWNER\$m\$1", "$SIBLING\$m\$1", "$SIBLING\$solo\$1", "$OWNER_KT\$f\$1", "$SIBLING_KT\$f\$1"),
-      pipeline().coroutineShims.keys,
+      coroutineOnly(pipeline().coroutineShims).keys,
     )
   }
+
+  /**
+   * The same directories carry the local-class shims (#95): the owners' own local classes in the members
+   * they keep native get a dispatch entry and their originals ship, and no sibling-derived class is among them.
+   */
+  @Test fun `the local-class shims are the owners' own local classes, never a sibling's`() {
+    val o = pipeline()
+    val owned = setOf("$OWNER\$m\$1\$1", "$OWNER\$mk\$1")
+    assertEquals(owned, (o.coroutineOriginals - coroutineOnly(o.coroutineOriginals).keys).keys)
+    assertEquals(owned, (o.coroutineShims - coroutineOnly(o.coroutineShims).keys).keys)
+    for (name in owned) assertEquals("the original ships verbatim", originOf(o.coroutineOriginals.getValue(name)), originOf(o.coroutineShims.getValue(name)))
+  }
+
+  private fun coroutineOnly(classes: Map<String, ByteArray>): Map<String, ByteArray> =
+    classes.filterValues { ClassFileAsmUtils.isCoroutineImplSubclass(it) }
 
   @Test fun `an incremental shim run drops a sibling-derived original and keeps its shim`() {
     val (d, _) = runPipeline()
@@ -482,7 +500,8 @@ class SiblingNestedClassNamingTest {
     }
     shimTask(d).rewrite(inputChanges(incremental = true, changes = changes))
     assertTrue("the stale raw original must be gone", !stale.exists())
-    assertEquals(setOf("$OWNER\$m\$1", "$OWNER_KT\$f\$1"), classesIn(d.originals).keys)
+    assertEquals(setOf("$OWNER\$m\$1", "$OWNER_KT\$f\$1"), coroutineOnly(classesIn(d.originals)).keys)
+    assertTrue("no sibling-derived original of either family", classesIn(d.originals).keys.none { it.startsWith(SIBLING) })
     assertTrue(classesIn(d.shims).keys.containsAll(setOf("$SIBLING\$m\$1", "$OWNER\$m\$1")))
   }
 

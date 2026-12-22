@@ -86,7 +86,7 @@ internal class EnvInfo(val rows: List<Pair<String, String>>) {
           "Device" to "$model0${if (device.isEmulator) " (emulator)" else ""}, Android $release (API $sdk), $abi",
           "App" to app.packageName,
           "App HotSwan runtime" to app.heartbeat.hotswanVersion.ifEmpty { "unknown" },
-        ),
+        ) + listOfNotNull(app.process?.let { "App process" to it }),
       )
     }
 

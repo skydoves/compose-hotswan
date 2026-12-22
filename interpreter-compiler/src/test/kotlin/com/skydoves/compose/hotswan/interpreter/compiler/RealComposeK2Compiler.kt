@@ -306,6 +306,7 @@ internal object RealComposeK2Compiler {
    *   `context(name: Type)`. Off by default.
    * @param ceiling compile with the ceiling Kotlin line (`kotlin-consumer-ceiling`) and its own Compose plugin
    *   instead of the catalog compiler, in a separate JVM; see [compileOnCeiling].
+   * @param allWarningsAsErrors `-Werror`, applied by kotlinc's own `GroupingMessageCollector` on both lines.
    */
   fun compile(
     workDir: File,
@@ -317,6 +318,7 @@ internal object RealComposeK2Compiler {
     contextParameters: Boolean = false,
     extraClasspath: List<File> = emptyList(),
     ceiling: Boolean = false,
+    allWarningsAsErrors: Boolean = false,
   ): Result {
     val srcDir = File(workDir, "src").apply { mkdirs() }
     val outDir = File(workDir, "classes").apply { mkdirs() }
@@ -324,7 +326,7 @@ internal object RealComposeK2Compiler {
     if (ceiling) {
       return compileOnCeiling(
         workDir, srcDir, outDir, moduleName, hotswanPluginOptions, jvmTarget, composePluginOptions,
-        contextParameters, extraClasspath,
+        contextParameters, extraClasspath, allWarningsAsErrors,
       )
     }
 
@@ -354,6 +356,7 @@ internal object RealComposeK2Compiler {
       // Opt-in `-Xcontext-parameters`, off by default so other fixtures keep their language configuration. A
       // fixture declaring `context(x: T)` needs it; real apps that use the feature turn it on in their own build.
       if (contextParameters) this.contextParameters = true
+      this.allWarningsAsErrors = allWarningsAsErrors
       pluginClasspaths = (composePluginJars() + hotswanPluginRoots()).map { it.absolutePath }.toTypedArray()
       this.pluginOptions = (
         hotswanPluginOptions.map { "plugin:$INTERPRETER_COMPILER_PLUGIN_ID:$it" } +
@@ -416,6 +419,7 @@ internal object RealComposeK2Compiler {
     composePluginOptions: List<String>,
     contextParameters: Boolean,
     extraClasspath: List<File>,
+    allWarningsAsErrors: Boolean,
   ): Result {
     val compilerCp = requiredClasspathProperty(CEILING_COMPILER_CP_PROPERTY)
     val stdlib = compilerCp.filter { it.name.startsWith("kotlin-stdlib-") && it.extension == "jar" }
@@ -431,6 +435,7 @@ internal object RealComposeK2Compiler {
       addAll(listOf("-cp", (stdlib + composeRuntimeJars() + extraClasspath).joinToString(File.pathSeparator)))
       if (jvmTarget != null) addAll(listOf("-jvm-target", jvmTarget))
       if (contextParameters) add("-Xcontext-parameters")
+      if (allWarningsAsErrors) add("-Werror")
       val plugins = requiredClasspathProperty(CEILING_COMPOSE_PLUGIN_CP_PROPERTY) + hotswanPluginRoots()
       add("-Xplugin=" + plugins.joinToString(",") { it.absolutePath })
       options.forEach { addAll(listOf("-P", it)) }

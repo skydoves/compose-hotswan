@@ -268,10 +268,10 @@ class DomainTypeRegistrationTest {
       mapOf(thunkSource, routesFile(route("Home", serialName = "route"), route("Detail", serialName = "route"))),
     )
     assertTrue("compile must succeed: ${r.errors}", r.exitOk)
-    val warning = r.messages.firstOrNull { it.startsWith("WARNING") && it.contains("serial name") }
+    val warning = r.messages.firstOrNull { it.startsWith("FIXED_WARNING") && it.contains("serial name") }
     // Without the build-time report the clash is only observable on a device, in NSLog, after the state was already
     // restored as the wrong type.
-    assertTrue("the clash must be reported at build time, got ${r.messages.filter { it.startsWith("WARNING") }}", warning != null)
+    assertTrue("the clash must be reported at build time, got ${r.messages.filter { it.startsWith("FIXED_WARNING") }}", warning != null)
     assertTrue("it must name the id", warning!!.contains("'route'"))
     assertTrue("it must name both types", warning.contains("demo.Home") && warning.contains("demo.Detail"))
     assertTrue("it must state the remedy", warning.contains("@SerialName"))

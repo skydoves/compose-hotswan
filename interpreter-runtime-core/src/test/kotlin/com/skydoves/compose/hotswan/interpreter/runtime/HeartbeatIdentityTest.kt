@@ -141,6 +141,48 @@ class HeartbeatIdentityTest {
     }
   }
 
+  // Issue #101: every process of an app shares the port file, so the package alone cannot tell the pusher it
+  // reached the process with the screen. The heartbeat names the process, the app's UI processes and the pid.
+  @Test
+  fun `the heartbeat names the answering process and the app's UI processes`() {
+    val s = HotSwanV2Server(
+      InterpreterDispatcher(ClassTable(), StubArtBridge()),
+      javaClass.classLoader!!,
+      basePort = freePort(),
+      mainThread = ImmediateMainThread,
+      appIdentity = "com.example.app",
+      processName = "com.example.app:worker",
+      uiProcesses = listOf("com.example.app", "com.example.app:ui"),
+      processId = 4783,
+    )
+    try {
+      val frame = heartbeat(s)
+      val body = bodyOf(frame)
+      assertTrue(body, body.contains("\"processName\":\"com.example.app:worker\""))
+      assertTrue(body, body.contains("\"uiProcesses\":[\"com.example.app\",\"com.example.app:ui\"]"))
+      assertTrue(body, body.contains("\"pid\":4783"))
+      val hb = decode(frame)
+      assertEquals("com.example.app:worker", hb.processName)
+      assertEquals(listOf("com.example.app", "com.example.app:ui"), hb.uiProcesses)
+      assertEquals(4783, hb.pid)
+    } finally {
+      s.stop()
+    }
+  }
+
+  @Test
+  fun `a host that names no process reports the not-reported sentinels`() {
+    val s = server("com.example.app")
+    try {
+      val hb = decode(heartbeat(s))
+      assertEquals("", hb.processName)
+      assertEquals(emptyList<String>(), hb.uiProcesses)
+      assertEquals(-1, hb.pid)
+    } finally {
+      s.stop()
+    }
+  }
+
   @Test
   fun `the identity is stable across heartbeats, like the session id`() {
     val s = server("com.example.app")

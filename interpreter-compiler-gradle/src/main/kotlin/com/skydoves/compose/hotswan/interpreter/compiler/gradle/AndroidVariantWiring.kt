@@ -216,6 +216,8 @@ internal object AndroidVariantWiring {
           it.libraryBaselines.from(
             CrossModuleArtifacts.onClasspath(project, variant.runtimeConfiguration, CrossModuleArtifacts.Channel.ANDROID_BASELINE),
           )
+          // Only the app packages it: one process, one choice, and the app's assets win the merge anyway.
+          it.compiledUntilEdited.set(extension.compiledUntilEdited)
         }
         // The app's last merged assets hold every module's install-time refused declarations, so the reload can name
         // an edit it leaves out (#41). The reload task only reads them: `@Internal`, so no asset merge

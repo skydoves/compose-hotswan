@@ -630,6 +630,9 @@ public class HotSwanV2Server(
      */
     private const val DRAIN_POLL_MS: Long = 24L
 
+    /** The longest [warmUpForRecordedRestore] waits for its recompose (#91). */
+    private const val WARMUP_CAP_MS: Long = 2_000L
+
     /** The coarse cadence, the other arm of [fineDrainEnabled]. */
     private const val COARSE_DRAIN_POLL_MS: Long = 120L
 
@@ -778,6 +781,13 @@ public class HotSwanV2Server(
    * reload's timer cannot clear a newer one's state.
    */
   @Volatile private var reloadGeneration: Long = 0
+
+  /**
+   * Under `compiledUntilEdited` (#91): units a reload marked but that did not reach that reload's recompose
+   * (the swap threw). Their first interpreted pass, and the whole-tree pass that reaches scopes compiled code ran, go to
+   * the next reload instead of being lost. Only [handleReload] touches it, under the instance monitor.
+   */
+  private var unitsAwaitingFirstPass: Set<String> = emptySet()
 
   /**
    * The saved-state injection of the latest reload that made one, until its settle takes back what the recompose did
@@ -1694,6 +1704,8 @@ public class HotSwanV2Server(
           "Missing fields: $preview$tail",
       )
     }
+    // Under `compiledUntilEdited`, a push that restores recorded `remember` values first needs them recorded.
+    warmUpForRecordedRestore(request)
     // All validation passed: apply atomically (we hold the @Synchronized monitor).
     return try {
       var reloadedCount = 0
@@ -1736,6 +1748,15 @@ public class HotSwanV2Server(
       // Every method whose code this push changed: the code tokens to bump ([CodeInvalidationSignal]).
       val changedCode = LinkedHashSet<CodeKey>()
       val firstInterpretedClasses = LinkedHashSet<String>()
+      // Under `compiledUntilEdited` (#91): the classes whose code this push changed, whose units run
+      // interpreted from now on, and why compiled code would bypass a change ([ComposableKeyDelta.reachedByCompiledCode]).
+      val editedClasses = LinkedHashSet<String>()
+      val reachedByCompiledCode = LinkedHashSet<String>()
+      var newlyEditedUnits: Set<String> = emptySet()
+      var everythingNowInterpreted = false
+      // Read before this push marks anything: the units whose lambdas are interpreted already.
+      val everythingBefore = CompiledUntilEdited.interpretsEverything
+      val unitsBefore = if (CompiledUntilEdited.enabled) CompiledUntilEdited.editedUnits() else emptySet()
       var revertedToInstalled = false
       // What the tokens cannot carry; see [codeTokenIneligibility].
       var nonComposableChanged = false
@@ -1753,48 +1774,74 @@ public class HotSwanV2Server(
           HotLog.i(TAG, "reload withhold $withheld — reverted to the installed build's body")
         }
       }
-      for ((internalName, bytes) in classesToRegister) {
-        // Swaps the class (keeping static fields and `clinitGuard`) and diffs each composable:
-        // structural changes re-create groups, body-only changes re-run scopes, and changed
-        // `remember {}` initializers are reported for re-initialization.
-        val delta = dispatcher.classTable.swapAndCollectComposableKeyDelta(bytes)
-        detectedChangedKeys += delta.structuralKeys
-        detectedBodyChangedKeys += delta.bodyChangedKeys
-        delta.changedCacheOrdinals.forEach { (k, ords) -> changedCacheOrdinals.getOrPut(k) { LinkedHashSet() }.addAll(ords) }
-        staticInitChangedClasses += delta.staticInitChangedClasses
-        keylessBodyChangedClasses += delta.keylessBodyChangedClasses
-        changedLambdaClasses += delta.changedLambdaClasses
-        delta.declinedMethods.forEach { declinedMethods.putIfAbsent(it.method, it.remedy) }
-        reconciledMethods += delta.reconciledMethods
-        swapGroupReplaceKeys += delta.groupReplaceKeys
-        delta.codeChangedMethods.forEach { changedCode += CodeKey.of(internalName, it) }
-        if (delta.firstInterpreted) firstInterpretedClasses += internalName
-        if ((delta.codeChangedMethods + delta.codeAddedMethods).any { !Interpreter.takesComposer(CodeKey.of(internalName, it).desc) }) {
-          nonComposableChanged = true
+      try {
+        for ((internalName, bytes) in classesToRegister) {
+          // A class the baseline does not hold runs from the install-time DEX or is new: installing it is a change.
+          val wasResident = !CompiledUntilEdited.enabled || dispatcher.classTable.isInterpreterResident(internalName)
+          // Swaps the class (keeping static fields and `clinitGuard`) and diffs each composable:
+          // structural changes re-create groups, body-only changes re-run scopes, and changed
+          // `remember {}` initializers are reported for re-initialization.
+          val delta = dispatcher.classTable.swapAndCollectComposableKeyDelta(bytes)
+          if (CompiledUntilEdited.enabled && delta.installed && (!wasResident || changesRunningCode(delta))) {
+            editedClasses += internalName
+            delta.reachedByCompiledCode?.let { reachedByCompiledCode += it }
+          }
+          detectedChangedKeys += delta.structuralKeys
+          detectedBodyChangedKeys += delta.bodyChangedKeys
+          delta.changedCacheOrdinals.forEach { (k, ords) -> changedCacheOrdinals.getOrPut(k) { LinkedHashSet() }.addAll(ords) }
+          staticInitChangedClasses += delta.staticInitChangedClasses
+          keylessBodyChangedClasses += delta.keylessBodyChangedClasses
+          changedLambdaClasses += delta.changedLambdaClasses
+          delta.declinedMethods.forEach { declinedMethods.putIfAbsent(it.method, it.remedy) }
+          reconciledMethods += delta.reconciledMethods
+          swapGroupReplaceKeys += delta.groupReplaceKeys
+          delta.codeChangedMethods.forEach { changedCode += CodeKey.of(internalName, it) }
+          if (delta.firstInterpreted) firstInterpretedClasses += internalName
+          if ((delta.codeChangedMethods + delta.codeAddedMethods).any { !Interpreter.takesComposer(CodeKey.of(internalName, it).desc) }) {
+            nonComposableChanged = true
+          }
+          if (delta.codeRemovedMethods.isNotEmpty()) removedMethods = true
+          if (delta.superTypesChanged) superTypesChanged = true
+          // `reloadedCount` counts only classes that took effect, so the number the IDE prints is
+          // honest; `appliedCount` carries the same value.
+          if (delta.installed) {
+            reloadedCount += 1
+            appliedCount += 1
+          } else if (delta.notReloadable) {
+            // Not a refusal: the pusher must neither record these bytes as delivered nor memoize them as refused, or
+            // the next push would skip the class and a restart would never be asked for.
+            notReloadableClasses += internalName
+            if (delta.notReloadableSeen) notReloadableSeenClasses += internalName
+          } else if (!delta.heldAlready) {
+            // ...and name it: the pusher's delivered-class ledger is keyed by name, so without this
+            // the refused class's fingerprint would be promoted as delivered and the edit never
+            // re-sent.
+            refusedClasses += internalName
+          }
+          HotLog.i(TAG, "reload register $internalName (${bytes.size} bytes)")
         }
-        if (delta.codeRemovedMethods.isNotEmpty()) removedMethods = true
-        if (delta.superTypesChanged) superTypesChanged = true
-        // `reloadedCount` counts only classes that took effect, so the number the IDE prints is
-        // honest; `appliedCount` carries the same value.
-        if (delta.installed) {
-          reloadedCount += 1
-          appliedCount += 1
-        } else if (delta.notReloadable) {
-          // Not a refusal: the pusher must neither record these bytes as delivered nor memoize them as refused, or
-          // the next push would skip the class and a restart would never be asked for.
-          notReloadableClasses += internalName
-          if (delta.notReloadableSeen) notReloadableSeenClasses += internalName
-        } else if (!delta.heldAlready) {
-          // ...and name it: the pusher's delivered-class ledger is keyed by name, so without this
-          // the refused class's fingerprint would be promoted as delivered and the edit never
-          // re-sent.
-          refusedClasses += internalName
+        for (removed in request.removedClasses) {
+          dispatcher.classTable.unregister(removed)
+          HotLog.i(TAG, "reload unregister $removed")
         }
-        HotLog.i(TAG, "reload register $internalName (${bytes.size} bytes)")
-      }
-      for (removed in request.removedClasses) {
-        dispatcher.classTable.unregister(removed)
-        HotLog.i(TAG, "reload unregister $removed")
+      } finally {
+        // In a finally: a class installed before a later one threw is held (the pusher will not re-send it), so
+        // leaving its unit compiled would keep the edit off screen for good.
+        if (CompiledUntilEdited.enabled) {
+          // Units an earlier reload marked but failed before their first pass: this one gives it to them.
+          newlyEditedUnits = CompiledUntilEdited.markEdited(editedClasses + request.removedClasses) + unitsAwaitingFirstPass
+          unitsAwaitingFirstPass = newlyEditedUnits
+          reachedByCompiledCode.firstOrNull()?.let { reason ->
+            everythingNowInterpreted = CompiledUntilEdited.interpretEverything(reason) || everythingNowInterpreted
+          }
+          HotLog.i(
+            TAG,
+            "compiledUntilEdited: ${editedClasses.size} of ${classesToRegister.size} pushed class(es) changed code; " +
+              "${newlyEditedUnits.size} unit(s) interpreted for the first time ${newlyEditedUnits.take(8)}; " +
+              "${CompiledUntilEdited.editedUnits().size} unit(s) interpreted in total" +
+              if (CompiledUntilEdited.interpretsEverything) "; every class runs interpreted" else "",
+          )
+        }
       }
       // The swapped classes carry their literals as freshly baked constants, so every overlay entry
       // they re-bake is superseded; drop those now (after the swap, before the recompose) so a
@@ -1826,6 +1873,8 @@ public class HotSwanV2Server(
           RecomposerInvalidator.supportsStructuralHotReload(classLoader)
       }
       lastBuildId = request.buildId
+      // Past the swap: this reload's recompose gives the marked units their first pass.
+      unitsAwaitingFirstPass = emptySet()
       // The recompose must run on the main thread (slot tables and composers are
       // main-thread-confined). It is posted and `Ok` is replied immediately: the swap is all the
       // reply confirms, and running a slow interpreted recompose inline would block the socket past
@@ -1839,10 +1888,21 @@ public class HotSwanV2Server(
       val bodyOnlyKeys = detectedBodyChangedKeys.filter { it !in keysToReCreate }.distinct()
       val classesN = reloadedCount
       dispatcher.interpreter.resetPerfCounters()
+      // Under `compiledUntilEdited`: the units this reload first runs interpreted re-create the lambdas compiled code
+      // memoized, in this reload's recompose window only; cleared by the settle with the other hooks.
+      // Merged with a pass an earlier reload armed whose recompose has not run yet, which this one would otherwise drop.
+      val firstPass = when {
+        !CompiledUntilEdited.enabled || everythingBefore || !CompiledUntilEdited.firstPassReinitsLambdas -> null
+        everythingNowInterpreted -> StackInterpreter.FirstInterpretedPass(emptySet(), allExcept = unitsBefore)
+        newlyEditedUnits.isNotEmpty() -> StackInterpreter.FirstInterpretedPass(newlyEditedUnits)
+        else -> null
+      }
       // Arm re-initialization of exactly the `remember {}` slots whose initializer changed, for
-      // this reload's recompose window only; cleared by the settle.
-      dispatcher.interpreter.hotReloadCacheReinit =
-        if (changedCacheOrdinals.isEmpty()) null else changedCacheOrdinals.mapValues { it.value.toIntArray() }
+      // this reload's recompose window only; cleared by the settle. Under `compiledUntilEdited` it also carries the
+      // first-interpreted pass, this reload's merged with one a warm-up or an unsettled reload armed.
+      val changedOrdinals = if (changedCacheOrdinals.isEmpty()) null else changedCacheOrdinals.mapValues { it.value.toIntArray() }
+      val armedReinit = if (CompiledUntilEdited.enabled) dispatcher.interpreter.reinitWith(changedOrdinals, firstPass) else changedOrdinals
+      dispatcher.interpreter.hotReloadCacheReinit = armedReinit
       // Same window, same disarm: during this reload's forced recompose no argument in a recompiled
       // body can keep the compiler's `ParamState.Static` promise, so a `remember(...)` keyed on one
       // must see the new value. See [StackInterpreter.composeStaticArgsAreVoid]. Closed by this
@@ -1876,7 +1936,8 @@ public class HotSwanV2Server(
         revertedToInstalled = revertedToInstalled,
         cacheReinit = changedCacheOrdinals.isNotEmpty(),
         removedClasses = request.removedClasses.isNotEmpty(),
-        firstInterpreted = firstInterpretedClasses.isNotEmpty(),
+        // A unit that ran compiled until now subscribed no scope to its code tokens, so only the whole tree reaches it.
+        firstInterpreted = firstInterpretedClasses.isNotEmpty() || newlyEditedUnits.isNotEmpty() || everythingNowInterpreted,
         nonComposableChanged = nonComposableChanged,
         removedMethods = removedMethods,
         superTypesChanged = superTypesChanged,
@@ -2108,6 +2169,7 @@ public class HotSwanV2Server(
               )
             } else {
               val effects = EffectRestarter.restartEditedEffects(slotSnapshot, changedLambdaClasses, currentLayout = ::currentFinalFieldLayout)
+              warnStartedCompiled(effects)
               // Compose re-creates one whose key changed in this recompose; only the settle can tell which.
               heldForCaptureChange.set(effects.captureChanged)
               if (effects.restarted.isNotEmpty()) {
@@ -2289,7 +2351,9 @@ public class HotSwanV2Server(
         // here (that would corrupt `RememberObserver` ordering on a later group removal). Disarm,
         // unless a newer reload has re-armed (its own poll will disarm).
         if (reloadGeneration == thisReloadGen) {
-          dispatcher.interpreter.hotReloadCacheReinit = null
+          // Only what this reload armed: the next reload's `compiledUntilEdited` warm-up arms its first pass here
+          // before it bumps the generation, and that pass must reach the next reload's recompose (#91).
+          if (dispatcher.interpreter.hotReloadCacheReinit === armedReinit) dispatcher.interpreter.hotReloadCacheReinit = null
           dispatcher.interpreter.hotReloadCacheRestore = null
           dispatcher.interpreter.hotReloadSkipCacheRestore = false
           // Drop any literal read probe this reload superseded: the reload re-baked its literals,
@@ -2492,6 +2556,21 @@ public class HotSwanV2Server(
   }
 
   /**
+   * Says which edited effects cannot follow the edit because compiled code started them ([EffectRestarter.Result.startedCompiled],
+   * #91). A warning of its own: the general "nothing matched" line would read as a name mismatch.
+   */
+  private fun warnStartedCompiled(effects: EffectRestarter.Result) {
+    if (effects.startedCompiled.isEmpty()) return
+    HotLog.w(
+      TAG,
+      "compiledUntilEdited: ${effects.startedCompiled.size} running effect(s) whose body you just edited were started by " +
+        "the code compiled into the app, before this file's first reload, so they keep running the installed body " +
+        "until their key changes or the screen is left and entered again (or the app is installed again): " +
+        effects.startedCompiled.joinToString(),
+    )
+  }
+
+  /**
    * The edited-effect restart a reload leaves to its settle: restarts only the edited effects
    * Compose still remembers after the recompose. One Compose forgot was re-created on the new body
    * (a changed key, a replaced group) or left the screen; restarting it too would run the new body
@@ -2526,6 +2605,7 @@ public class HotSwanV2Server(
       onlyLive = true,
       currentLayout = ::currentFinalFieldLayout,
     )
+    warnStartedCompiled(effects)
     if (effects.restarted.isNotEmpty()) {
       HotLog.w(
         TAG,
@@ -2951,6 +3031,76 @@ public class HotSwanV2Server(
       HotLog.e(TAG, "literal-patch failed", e)
       Messages.LiteralPatchResponse(ok = false, message = e.message ?: e.javaClass.simpleName)
     }
+  }
+
+  /**
+   * Whether [delta] changed the code its class runs: a method body, an added or removed method, the static
+   * initializer, the supertypes, or a class shadow-registered for the first time. A push that differs only in debug
+   * information (shifted line numbers) changes none of these, so its unit keeps running compiled.
+   */
+  private fun changesRunningCode(delta: ClassTable.ComposableKeyDelta): Boolean =
+    delta.codeChangedMethods.isNotEmpty() || delta.codeAddedMethods.isNotEmpty() || delta.codeRemovedMethods.isNotEmpty() ||
+      delta.staticInitChangedClasses.isNotEmpty() || delta.superTypesChanged || delta.firstInterpreted ||
+      delta.structuralKeys.isNotEmpty() || delta.bodyChangedKeys.isNotEmpty() || delta.keylessBodyChangedClasses.isNotEmpty() ||
+      delta.groupReplaceKeys.isNotEmpty() || delta.changedCacheOrdinals.isNotEmpty()
+
+  /**
+   * Under `compiledUntilEdited` (#91): before a push that names group keys to re-create
+   * (`-PhotswanGroupKeys`), turn every class to the interpreter and recompose once with the code already installed,
+   * so the interpreter records the `remember {}` values that push restores into the re-created groups
+   * ([StackInterpreter.hotReloadCacheRestore]). Compiled code records nothing, and the restore reads only that record.
+   * Every class, not only the edited units: a re-created group's children re-run in the same pass and restore from
+   * the same record. A push naming no group keys never needs it: the keys it re-creates are the ones the device
+   * detects as structural, each also a body-changed key, which suppresses the restore
+   * ([StackInterpreter.hotReloadSkipCacheRestore]), so nothing would read the record (pinned by
+   * `CompiledUntilEditedTest`). Waits for the recompose to drain, at most [WARMUP_CAP_MS].
+   */
+  private fun warmUpForRecordedRestore(request: Protocol.DecodedInterpreterReloadRequest) {
+    if (!CompiledUntilEdited.enabled || request.changedGroupKeys.isEmpty() || CompiledUntilEdited.interpretsEverything) return
+    if (!CompiledUntilEdited.restoreWarmUp) {
+      HotLog.w(TAG, "compiledUntilEdited warm-up SKIPPED (debug.hotswan.cueRestoreWarmUp=false): units no reload changed restore nothing")
+      return
+    }
+    val reason = "this push names group keys to re-create (-PhotswanGroupKeys), and the remember values restored into " +
+      "them are recorded only while code runs interpreted"
+    val unitsBefore = CompiledUntilEdited.editedUnits()
+    if (!CompiledUntilEdited.interpretEverything(reason)) return
+    // The warm-up pass is the first interpreted one for every other unit: re-create what compiled code memoized. Left
+    // armed for the reload, which merges it into its own: a warm-up that runs out of time before its recompose hands its
+    // pass to the reload's recompose instead of dropping it, and the reload's settle disarms it.
+    if (CompiledUntilEdited.firstPassReinitsLambdas) {
+      dispatcher.interpreter.hotReloadCacheReinit = dispatcher.interpreter.reinitWith(
+        dispatcher.interpreter.hotReloadCacheReinit,
+        StackInterpreter.FirstInterpretedPass(emptySet(), allExcept = unitsBefore),
+      )
+    }
+    val t0 = System.nanoTime()
+    val drained = java.util.concurrent.CountDownLatch(1)
+    val idle = java.util.concurrent.atomic.AtomicBoolean(false)
+    val pollMs = reloadDrainPollMs
+    // Wall time bounds a real main thread; the count bounds an executor that runs `postDelayed` inline.
+    val lastAttempt = (WARMUP_CAP_MS / pollMs).toInt()
+    fun poll(attempt: Int) {
+      val quiet = runCatching { RecomposerInvalidator.recomposerIdle(classLoader) }.getOrDefault(false)
+      if (quiet || attempt >= lastAttempt || (System.nanoTime() - t0) / 1_000_000 >= WARMUP_CAP_MS) {
+        idle.set(quiet)
+        drained.countDown()
+      } else {
+        mainThread.postDelayed(pollMs) { poll(attempt + 1) }
+      }
+    }
+    mainThread.post {
+      runCatching { RecomposerInvalidator.invalidateAllPreservingState(classLoader) }
+        .onFailure { HotLog.w(TAG, "compiledUntilEdited warm-up: invalidateAllPreservingState failed: ${it.message}") }
+      mainThread.postDelayed(pollMs) { poll(0) }
+    }
+    val inTime = drained.await(WARMUP_CAP_MS + 500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+    HotLog.i(
+      TAG,
+      "compiledUntilEdited warm-up: recomposed with the installed code so the restore has its record; " +
+        "${if (inTime && idle.get()) "drained" else "NOT drained (the restore may miss values)"} in " +
+        "${(System.nanoTime() - t0) / 1_000_000} ms",
+    )
   }
 
   /**

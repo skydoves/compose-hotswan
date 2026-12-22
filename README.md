@@ -237,6 +237,7 @@ hotSwanCompiler {
   desktopEnabled = true         // instrument Compose Desktop (JVM) compilations
   iosEnabled = true             // next release: false leaves the iOS targets as they are without HotSwan
   iosPromoteRemember = true     // iOS: serializable `remember` survives a full reload
+  compiledUntilEdited = false   // next release: code runs compiled until you edit it
 
   exclude("com.example.legacy.*")
 }
@@ -251,6 +252,7 @@ hotSwanCompiler {
 | `desktopEnabled` | `true` | Instrument the JVM target of a Compose Multiplatform project so a desktop window reloads. It is instrumented only in builds that run the app, such as **Run**, `run` or `jvmRun`; packaging and publishing compile it without HotSwan. |
 | `iosEnabled` | `true` | Coming in the next release; 2.4.2 does not have it. When `false`, the iOS targets build as they do without HotSwan: no HotSwan runtime in the framework, no compiler pass or reload task, nothing added to the Xcode build. Android and Desktop still reload, so a Kotlin Multiplatform library HotSwan reaches for its Android target keeps a plain iOS framework. |
 | `iosPromoteRemember` | `true` | On the iOS simulator, promote plain `remember` of serializable values to `rememberSaveable` so it survives a full reload. |
+| `compiledUntilEdited` | `false` | Coming in the next release; 2.4.2 does not have it. When `true`, instrumented code runs compiled until a reload changes it, so code that runs every frame keeps its speed. See [Code that runs every frame](#code-that-runs-every-frame). |
 | `iosBundleId` | unset | Fallback bundle id for the iOS simulator delivery task when it cannot be derived. Leave it unset unless HotSwan asks for it. |
 | `strictManifestLint` | `false` | Deprecated, and has no effect: the manifest check it configures is not run by any build. It will be removed in a future major version. |
 | `exclude(...)` | none | Keep classes out of instrumentation by fully qualified name. A pattern ending in `.**` matches every class in that package and its subpackages (`com.example.legacy.**`), one ending in `.*` matches the classes directly in that package (`com.example.legacy.*`), and anything else must equal the class name (`com.example.legacy.OldScreen`). A wildcard anywhere else, as in `com.example.Legacy*`, is read literally and matches nothing. An excluded class compiles as it would without HotSwan, and edits to it need a rebuild. |
@@ -283,13 +285,71 @@ The `preview { }` block inside `hotSwanCompiler` configures `captureAllPreviews`
 `false`) and `demoMode` (default `true`). The preview runner itself needs
 `debugImplementation("com.github.skydoves.compose.hotswan:preview:<version>")`.
 
+### Code that runs every frame
+
+By default every instrumented method runs in HotSwan's interpreter from launch, so code that runs on
+every frame, such as a `Canvas` or a `drawWithCache { onDrawBehind { } }` block, is many times slower
+than without HotSwan: a screen of animated canvases can drop from 60 to a few frames per second.
+`compiledUntilEdited = true` (from the next release; 2.4.2 does not have it) runs each class compiled
+until a reload changes it. Measured on an API 34 emulator with 15 animated canvases, one canvas's draw
+block took about 30 µs with it, the same as without HotSwan, against about 1,700 µs without it.
+
+What it trades:
+
+- The code you edit runs interpreted until the app is installed again (**Run** in the IDE, or
+  `hotswan run`), so editing the per-frame code itself makes that code slow again. Editing a screen
+  that calls it does not: code you have not edited stays compiled.
+- What turns interpreted is the whole file or class you edit: a file's top-level functions together,
+  or an outermost class with its nested classes, and every lambda inside them. Editing a screen in the
+  same file as its `Canvas` makes that canvas interpreted too, so keep per-frame drawing code in a file
+  of its own.
+- The first reload of a file recomposes the whole screen, which took about 0.6 s longer on a large
+  screen when measured.
+- A few edits reach code that runs compiled without asking HotSwan: a changed constructor; changed
+  default arguments of a function that is not `@Composable`, which compiled callers compute; a changed
+  initializer in a file or class whose top-level or companion values other code can read (any of them,
+  not only the one you changed); a new class that extends another class; or a class HotSwan has no
+  interpreted copy of. Such a reload turns every class to the interpreter for the rest of the run, as
+  without this option, and the device log says why. So does a reload run with `-PhotswanGroupKeys`,
+  whose restored `remember` values are recorded only while code runs interpreted.
+- What compiled code stored in `remember` is built again the first time its file runs interpreted (its
+  first reload, or a reload that turns every class interpreted), so it runs your edits: a lambda, an
+  object (`remember { object : ... }`), an instance of a local class, a suspend lambda. What such an
+  object held starts over, and the device log names it. It is a new instance, so where compiled code
+  already handed the old one to something else (a `DisposableEffect` that registered it as a listener),
+  that holder keeps the old one, which runs the installed code. An object compiled code stored one level
+  deeper, such as inside a `mutableStateOf`, is not built again; where the edited function uses it as
+  its own type the reload fails, and reinstalling the app clears it.
+- A `LaunchedEffect` that compiled code started before its file's first reload keeps running the code
+  it was installed with until it starts again (its key changes, or you leave the screen and come back).
+  The device log names it. A callback that code handed to an object outside the screen before that
+  reload (a ViewModel, a listener) also keeps its installed code until it is created again, and nothing
+  names it.
+
+It applies to Android and Compose Desktop; iOS ignores it. Set it in the module you apply HotSwan to
+(the modules it reaches follow it), or for every module with `-Photswan.compiledUntilEdited=true`. On
+Android the app module's value is the one packaged. To turn it on or off without rebuilding, use
+`adb shell setprop debug.hotswan.compiledUntilEdited true` (or `false`) and restart the app; the
+property stays set for every HotSwan app on the device until it is cleared
+(`adb shell setprop debug.hotswan.compiledUntilEdited ""`) or the device restarts.
+
+On Compose Desktop each module packages its own value, and the option is on when any module on the
+app's classpath asks for it, since a desktop build has no single app module to decide. Each module
+also packages what lets the first reload tell the classes you did not change, so every module needs
+the option from the build, and the app's log says when some were built without it. To override it for
+one run, pass `-Dhotswan.compiledUntilEdited=true` (or `false`) to the
+app's JVM, for example in `compose.desktop { application { jvmArgs += "-Dhotswan.compiledUntilEdited=true" } }`
+or in the VM options of an IDE run configuration. Turned on this way over a build made with it off,
+the first reload runs every class interpreted, and the app's log says so.
+
 ### Multi-module projects
 
 Write the `hotSwanCompiler` block in the module you applied HotSwan to. Every Compose module HotSwan
-reaches from there follows its `exclude(...)` patterns, `instrumentObjects` and `iosEnabled`, the
-options that decide which classes and targets are instrumented, also a module that applies HotSwan
-itself. In a module's own block, `exclude(...)` adds patterns, and `instrumentObjects` and `iosEnabled`
-override the inherited value (`iosEnabled` from the next release). A module that gets HotSwan another way
+reaches from there follows its `exclude(...)` patterns, `instrumentObjects`, `iosEnabled` and
+`compiledUntilEdited`, the options that decide which classes and targets are instrumented and how
+they run, also a module that applies HotSwan itself. In a module's own block, `exclude(...)` adds
+patterns, and the other three override the inherited value (`iosEnabled` and `compiledUntilEdited`
+from the next release). A module that gets HotSwan another way
 (its own build file, a convention plugin, the settings plugin) and that Gradle configures before yours
 cannot wait for your `iosEnabled`; it warns and names the `gradle.properties` line to use. The
 other options, `debugOnly` included, apply to the module that sets them; the boolean ones take the
@@ -317,8 +377,9 @@ settings and a root `subprojects { }` block is not allowed, so put these options
 ```properties
 hotswan.excludePatterns=com.example.storage.**
 hotswan.instrumentObjects=false
-# Next release; 2.4.2 ignores it.
+# Next release; 2.4.2 ignores them.
 hotswan.iosEnabled=false
+hotswan.compiledUntilEdited=true
 ```
 
 In that setup the module you applied HotSwan to warns when its own block sets one of these options,

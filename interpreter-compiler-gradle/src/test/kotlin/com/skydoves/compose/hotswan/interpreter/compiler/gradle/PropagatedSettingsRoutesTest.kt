@@ -56,8 +56,11 @@ class PropagatedSettingsRoutesTest {
       seededInstrumentObjects = true,
       iosEnabled = false,
       seededIosEnabled = true,
+      compiledUntilEdited = true,
+      seededCompiledUntilEdited = false,
     )!!
     assertTrue(w, w.contains(":app's hotSwanCompiler { } applies to :app only"))
+    assertTrue("#91: a desktop module the option does not reach packages no digests: $w", w.contains("`hotswan.compiledUntilEdited=true`"))
     assertTrue(
       "the whole list, so the line replaces the seed without losing it: $w",
       w.contains("`hotswan.excludePatterns=com.example.seed.**,com.example.storage.**`"),
@@ -77,8 +80,11 @@ class PropagatedSettingsRoutesTest {
       seededInstrumentObjects = true,
       iosEnabled = false,
       seededIosEnabled = false,
+      compiledUntilEdited = true,
+      seededCompiledUntilEdited = true,
     )!!
     assertFalse(w, w.contains("instrumentObjects"))
+    assertFalse("the property already turns it on everywhere: $w", w.contains("compiledUntilEdited"))
     assertFalse("the property already turns iOS off everywhere: $w", w.contains("iosEnabled"))
   }
 
@@ -93,6 +99,8 @@ class PropagatedSettingsRoutesTest {
         seededInstrumentObjects = false,
         iosEnabled = true,
         seededIosEnabled = true,
+        compiledUntilEdited = false,
+        seededCompiledUntilEdited = false,
       ),
     )
   }

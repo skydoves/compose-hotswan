@@ -42,6 +42,8 @@ shadow = "9.4.1"
 # ASM reads class files only up to the newest Java version it knows (9.11.1: Java 28). The runtime parses the
 # app's own classes on the device, so an app compiled for a newer Java target fails at launch until this moves
 # (#79: Java 25 on 9.7.1). `Java25ClassFileTest` in the runtime pins the ceiling.
+# The Gradle plugin bundles this version relocated rather than declaring it, so it never moves the ASM that AGP and the
+# other plugins of a build resolve (#103); `ShadedPublicationTest` fails if it is declared again.
 asm = "9.11.1"
 # Compose and AndroidX. :interpreter-runtime takes Compose compileOnly and the consumer's
 # app supplies it at runtime, so keep these close to what apps ship: the runtime's
@@ -75,6 +77,11 @@ androidx-activity-compose = { module = "androidx.activity:activity-compose", ver
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "androidx-core-ktx" }
 androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "androidx-lifecycle" }
 androidx-startup-runtime = { module = "androidx.startup:startup-runtime", version.ref = "androidx-startup" }
+
+[bundles]
+# The third-party modules `:interpreter-compiler-gradle` bundles relocated (#103), read by its `shaded`
+# configuration and by `:plugin:verifyThirdPartyNotices`, so a module bundled here is attributed too.
+hotswan-gradle-shaded = ["asm", "asm-tree", "asm-commons"]
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

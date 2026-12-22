@@ -101,6 +101,13 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
           .map { v -> v.toBoolean() }
           .orElse(true),
       )
+      // Compiled until edited (#91), default off: the app packages it for its runtime. Opt in with
+      // `hotSwanCompiler { compiledUntilEdited.set(true) }` or `-Photswan.compiledUntilEdited=true`.
+      it.compiledUntilEdited.convention(
+        target.providers.gradleProperty("hotswan.compiledUntilEdited")
+          .map { v -> v.toBoolean() }
+          .orElse(false),
+      )
       // Whether HotSwan touches the module's iOS (Kotlin/Native) targets at all. Default on; opt out with
       // `hotSwanCompiler { iosEnabled.set(false) }` or `-Photswan.iosEnabled=false`. Read once, by [settleIos].
       it.iosEnabled.convention(iosEnabledProperty(target).orElse(true))
@@ -2162,6 +2169,9 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
         .map { it.toBoolean() }.getOrElse(true),
       iosEnabled = extension.iosEnabled.get(),
       seededIosEnabled = iosEnabledProperty(appProject).getOrElse(true),
+      compiledUntilEdited = extension.compiledUntilEdited.get(),
+      seededCompiledUntilEdited = appProject.providers.gradleProperty("hotswan.compiledUntilEdited")
+        .map { it.toBoolean() }.getOrElse(false),
     )?.let { appProject.logger.warn(it) }
   }
 
@@ -2666,6 +2676,13 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
           task.dependsOn(extractTask, shimRewriteTask)
           task.interpClassDir.convention(extractTask.flatMap { it.outputDir })
           task.interpCoroutineDir.convention(shimRewriteTask.flatMap { it.originalsOutputDir })
+          task.compiledUntilEdited.convention(extension.compiledUntilEdited)
+          // An input only under the option, which digests these classes: off, editing a class HotSwan does not rewrite
+          // leaves this task UP-TO-DATE, as it was before the option existed (#91).
+          val noUserClasses = project.objects.directoryProperty()
+          task.userClassesDir.convention(
+            task.compiledUntilEdited.flatMap { on -> if (on) extractTask.flatMap { it.extraUserClassesOutputDir } else noUserClasses },
+          )
           task.outputDir.convention(
             project.layout.buildDirectory.dir("hotswan-v2/jvm-resources/$dirKey"),
           )
@@ -4152,8 +4169,8 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
     /**
      * Parse an `exit-registrars.json` document (a plain JSON array of fqName strings, the schema
      * `ExitRegistrarManifestWriter` writes) into the list of fqNames. Tolerant: a `null`/blank input yields
-     * an empty list (never throws). Hand-rolled (no kotlinx.serialization on the plugin classpath), mirroring
-     * the manifest readers in `HotReloadIosTask`. Pure → unit-tested.
+     * an empty list (never throws). Hand-rolled, mirroring the manifest readers in `HotReloadIosTask`.
+     * Pure → unit-tested.
      */
     internal fun parseExitRegistrarsJson(text: String?): List<String> {
       if (text.isNullOrBlank()) return emptyList()
@@ -5022,12 +5039,17 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
       seededInstrumentObjects: Boolean,
       iosEnabled: Boolean,
       seededIosEnabled: Boolean,
+      compiledUntilEdited: Boolean,
+      seededCompiledUntilEdited: Boolean,
     ): String? {
       val lines = listOfNotNull(
         excludePatterns.takeIf { (it - seededExcludePatterns.toSet()).isNotEmpty() }
           ?.let { "$PROP_EXCLUDE_PATTERNS=${it.distinct().joinToString(",")}" },
         instrumentObjects.takeIf { it != seededInstrumentObjects }?.let { "hotswan.instrumentObjects=$it" },
         iosEnabled.takeIf { it != seededIosEnabled }?.let { "hotswan.iosEnabled=$it" },
+        // A desktop module the option does not reach packages no install digests, so the first reload would turn every
+        // class interpreted (#91).
+        compiledUntilEdited.takeIf { it != seededCompiledUntilEdited }?.let { "hotswan.compiledUntilEdited=$it" },
       )
       if (lines.isEmpty()) return null
       return "hotswan: $applierPath's hotSwanCompiler { } applies to $applierPath only in this build. Under Gradle " +

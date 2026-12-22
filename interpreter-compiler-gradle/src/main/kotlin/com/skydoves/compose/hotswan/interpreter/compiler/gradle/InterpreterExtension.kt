@@ -361,6 +361,42 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
    */
   public abstract val emitOpStreamManifest: Property<Boolean>
 
+  /**
+   * Runs instrumented code compiled until a reload changes it. Default `false`.
+   *
+   * Without it, every instrumented method runs in HotSwan's interpreter from launch, so code that runs every frame
+   * (a `Canvas` or `drawWithCache { onDrawBehind { } }` block) is many times slower than without HotSwan. With it,
+   * each class runs its compiled body until a reload changes code in it, and only then runs interpreted. What turns
+   * interpreted is the whole file facade or outermost class you edit, with its nested classes and lambdas, so a screen
+   * in the same file as its `Canvas` takes the canvas with it. What it trades:
+   *  - the code you edit runs interpreted until the app is installed again (Run in the IDE, or `hotswan run`), so
+   *    editing the per-frame code itself makes that code slow again;
+   *  - a few edits reach code that runs compiled without asking the interpreter: a changed constructor, changed default
+   *    arguments of a function that is not composable, a changed initializer of a class whose static values other code
+   *    can read, a new class that extends another class, or a class the interpreter baseline does not hold. Such a
+   *    reload turns every class to the interpreter for the rest of the run, as without this option, and logs why;
+   *  - what compiled code stored in `remember` is built again the first time its file runs interpreted, so an object
+   *    held there starts over;
+   *  - an effect or coroutine that compiled code started before its file's first reload, or a lambda it handed to an
+   *    object outside the composition, keeps running the installed code until it is created again (a key change,
+   *    leaving and re-entering the screen).
+   *
+   * Android and Compose Desktop; iOS ignores it. It is read when the app is built and packaged with it: set it in the
+   * module you apply HotSwan to (the modules its propagation reaches follow it, see [inheritFrom]), or for every
+   * module with the Gradle property `-Photswan.compiledUntilEdited=true`. On a device,
+   * `adb shell setprop debug.hotswan.compiledUntilEdited true|false` (Android 8.0 and newer, for every HotSwan app on
+   * it) and an app restart override it either way. On Compose Desktop each module packages its own value and the
+   * option is on when any module asks for it; `-Dhotswan.compiledUntilEdited=true|false` in the app's JVM arguments
+   * overrides it.
+   *
+   * ```kotlin
+   * hotSwanCompiler {
+   *   compiledUntilEdited.set(true)
+   * }
+   * ```
+   */
+  public abstract val compiledUntilEdited: Property<Boolean>
+
   /** Appends a single pattern; equivalent to `excludePatterns.add(pattern)`. */
   public fun exclude(pattern: String) {
     excludePatterns.add(pattern)
@@ -386,6 +422,8 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
    *  - [instrumentObjects], as a convention, so this module's own `.set(...)` still wins.
    *  - [iosEnabled], as a convention too. A library propagation reached has no `hotSwanCompiler { }` of its own, so an
    *    Android app that wants its libraries' iOS frameworks left alone can only say it here (#90).
+   *  - [compiledUntilEdited], as a convention: a process-wide choice, packaged by the Android app and by every desktop
+   *    JVM module, so a reached desktop module packages what the app asked for (#91).
    *
    * The first two are read only when a compilation asks, which is why this can be wired after the module's `apply()`,
    * also on a module Gradle configured before the applier. [iosEnabled] decides what is registered while configuring,
@@ -402,6 +440,7 @@ public abstract class InterpreterExtension @Inject constructor(objects: ObjectFa
     excludePatterns.addAll(applier.excludePatterns.zip(seeded) { patterns, seed -> patterns - seed.toSet() })
     instrumentObjects.convention(applier.instrumentObjects)
     iosEnabled.convention(applier.iosEnabled)
+    compiledUntilEdited.convention(applier.compiledUntilEdited)
   }
 
   internal companion object {

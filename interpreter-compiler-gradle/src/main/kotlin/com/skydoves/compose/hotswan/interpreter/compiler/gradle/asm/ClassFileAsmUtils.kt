@@ -42,6 +42,19 @@ import org.objectweb.asm.tree.VarInsnNode
 internal object ClassFileAsmUtils {
 
   /**
+   * The [ClassWriter] every transform here writes with: ASM's, with the compute limits ASM 9.11 added raised to their
+   * maximum, 2 GiB of frame arrays and `Long.MAX_VALUE` operations per method (#103).
+   *
+   * The limits bound the work ASM spends on an untrusted class and throw `LimitExceededException` past it, whatever the
+   * flags: a method with a jump longer than 32 KiB makes `toByteArray` widen it and recompute the frames around it, at a
+   * cost of instructions times locals. At the default 10 MiB, javac's 49 KB method of 28,000 instructions over 60 locals
+   * failed (`AsmComputeLimitTest`). Every class written here is the build's own compile output, not untrusted input.
+   * ASM before 9.11, which this plugin ran on through 2.4.1, had no limit; the maximum is still reached by a method with
+   * many thousands of locals across such a jump.
+   */
+  fun newClassWriter(flags: Int): ClassWriter = ClassWriter(flags).apply { setComputeLimits(Int.MAX_VALUE, Long.MAX_VALUE) }
+
+  /**
    * Reads the JVM internal class name (`com/example/Foo`) from the class header in [bytes]. This is
    * the authoritative identity; the file name can disagree for nested classes or `@file:JvmName`.
    * Parses only the header.
@@ -111,7 +124,7 @@ internal object ClassFileAsmUtils {
       addAll(current)
     }
     cn.interfaces = merged.toMutableList()
-    val cw = ClassWriter(0)
+    val cw = newClassWriter(0)
     cn.accept(cw)
     return cw.toByteArray()
   }
@@ -364,7 +377,7 @@ internal object ClassFileAsmUtils {
       "renameClass maps a sibling `<owner><suffix>` to `<owner>`, got $oldInternalName -> $newInternalName"
     }
     val reader = ClassReader(bytes)
-    val writer = ClassWriter(0)
+    val writer = newClassWriter(0)
     val nestedPrefix = "$oldInternalName$"
     // `<owner>$<suffix>$`: a nested class keeps the suffix as a segment of its own (see the KDoc).
     val nestedTarget = "$newInternalName$" + oldInternalName.substring(newInternalName.length) + "$"
@@ -445,7 +458,7 @@ internal object ClassFileAsmUtils {
     // The copied forwarders are linear with their own small frames, and the owning class is unchanged
     // (the accessor already referenced `Foo`, and the sibling is `Foo` now), so a straight copy keeps
     // every StackMapTable entry valid. COMPUTE_MAXS only, no class loading (see renameClass).
-    val cw = ClassWriter(ClassWriter.COMPUTE_MAXS)
+    val cw = newClassWriter(ClassWriter.COMPUTE_MAXS)
     sibling.accept(cw)
     return cw.toByteArray()
   }
@@ -696,7 +709,7 @@ internal object ClassFileAsmUtils {
     sibling.methods.addAll(accessorMethods)
     sibling.methods.add(clinit)
     // COMPUTE_MAXS only; frames are copied verbatim (their type identity `OriginalFoo` is the sibling now).
-    val cw = ClassWriter(ClassWriter.COMPUTE_MAXS)
+    val cw = newClassWriter(ClassWriter.COMPUTE_MAXS)
     sibling.accept(cw)
     return cw.toByteArray()
   }
@@ -912,7 +925,7 @@ internal object ClassFileAsmUtils {
     sibling.methods.addAll(ctorsToLift)
     sibling.methods.addAll(defaultInstanceAccessors)
 
-    val cw = ClassWriter(ClassWriter.COMPUTE_MAXS)
+    val cw = newClassWriter(ClassWriter.COMPUTE_MAXS)
     sibling.accept(cw)
     return cw.toByteArray()
   }
@@ -991,7 +1004,7 @@ internal object ClassFileAsmUtils {
     if (sibling.fields == null) sibling.fields = ArrayList()
     sibling.fields.addAll(fieldsToLift)
 
-    val cw = ClassWriter(ClassWriter.COMPUTE_MAXS)
+    val cw = newClassWriter(ClassWriter.COMPUTE_MAXS)
     sibling.accept(cw)
     return cw.toByteArray()
   }
@@ -1321,7 +1334,7 @@ internal object ClassFileAsmUtils {
     }
     if (!rewroteAny) return bytes
     cn.methods.addAll(twins)
-    val cw = ClassWriter(ClassWriter.COMPUTE_MAXS)
+    val cw = newClassWriter(ClassWriter.COMPUTE_MAXS)
     cn.accept(cw)
     return cw.toByteArray()
   }
@@ -1556,7 +1569,7 @@ internal object ClassFileAsmUtils {
       added = true
     }
     if (!added) return bytes
-    val cw = ClassWriter(ClassWriter.COMPUTE_MAXS)
+    val cw = newClassWriter(ClassWriter.COMPUTE_MAXS)
     cn.accept(cw)
     return cw.toByteArray()
   }

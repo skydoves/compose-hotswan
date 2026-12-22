@@ -400,6 +400,140 @@ internal class StackInterpreter(
   @Volatile var hotReloadCacheReinit: Map<Any, IntArray>? = null
 
   /**
+   * A [hotReloadCacheReinit] that also carries a [FirstInterpretedPass] (`compiledUntilEdited`, #91): for
+   * the reload window in which units first run interpreted, their composable bodies re-create every lambda their
+   * `remember {}` slots hold ([CompiledUntilEditedCalls.memoizedLambdaOrdinals]). Compiled code memoized those lambdas
+   * as compiled instances, which keep running the installed code however the class is swapped: an edit to a lambda
+   * nested in a memoized one (a `drawWithCache` block's `onDrawBehind`) would never reach the screen. An interpreted
+   * lambda resolves its body by name when called, so once re-created it follows every later reload, as it does with the
+   * option off.
+   *
+   * Carried by the field the interpreter already reads for each body, armed and disarmed with it, so the option-off path
+   * reads nothing more than it did before the option existed.
+   */
+  class FirstPassReinit(ordinals: Map<Any, IntArray>, val pass: FirstInterpretedPass) : Map<Any, IntArray> by ordinals
+
+  /** The [FirstInterpretedPass] armed now, if any ([FirstPassReinit]). */
+  val firstInterpretedPass: FirstInterpretedPass? get() = (hotReloadCacheReinit as? FirstPassReinit)?.pass
+
+  /**
+   * Which units [firstInterpretedPass] covers: [units], or every unit but [allExcept] when that is set, plus whatever an
+   * [earlier] pass still armed covers. Each body instance claims it once ([claim]).
+   */
+  class FirstInterpretedPass(
+    private val units: Set<String>,
+    private val allExcept: Set<String>? = null,
+    private val earlier: FirstInterpretedPass? = null,
+  ) {
+    private val claimed: MutableSet<Any> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    fun covers(internalName: String): Boolean {
+      val unit = CompiledUntilEdited.unitOf(internalName)
+      return (if (allExcept != null) unit !in allExcept else unit in units) || earlier?.covers(internalName) == true
+    }
+
+    /** This pass merged with [previous], one an earlier reload armed whose recompose may not have run yet. */
+    fun after(previous: FirstInterpretedPass?): FirstInterpretedPass =
+      if (previous == null) this else FirstInterpretedPass(units, allExcept, previous)
+
+    /**
+     * True the first time the body instance [method] at [instanceKey] asks this pass or one it was merged with: it
+     * re-creates its lambdas once, also when a warm-up and its reload arm one pass after the other. Keyed by the
+     * method's name and descriptor, not its node, which the reload between those two passes replaces.
+     */
+    fun claim(method: MethodNode, instanceKey: Long): Boolean {
+      val key = (method.name + method.desc) to instanceKey
+      if (claimedEarlier(key)) return false
+      return claimed.add(key)
+    }
+
+    private fun claimedEarlier(key: Any): Boolean {
+      var p = earlier
+      while (p != null) {
+        if (key in p.claimed) return true
+        p = p.earlier
+      }
+      return false
+    }
+
+    override fun toString(): String = (if (allExcept != null) "every unit but ${allExcept.size}" else "$units") +
+      (earlier?.let { " + $it" } ?: "")
+  }
+
+  /**
+   * The re-init ordinals of [method] (identity [id]) while [reinit] is armed: the slots whose initializer changed, plus,
+   * under a [FirstPassReinit] that covers [owner], its lambda-holding slots
+   * ([CompiledUntilEditedCalls.memoizedLambdaOrdinals]). Those are pending until the body instance claims the pass
+   * ([claimFirstPass]), so encoded as `-(ordinal + 1)` in the same array: a frame carries no field the option-off path
+   * would allocate.
+   */
+  private fun reinitOrdinals(reinit: Map<Any, IntArray>, id: Any, owner: InterpretedClass, method: MethodNode): IntArray? {
+    val changed = reinit[id]
+    if (reinit !is FirstPassReinit || !reinit.pass.covers(owner.internalName)) return changed
+    val memoized = compiledCalls?.memoizedLambdaOrdinals(method) ?: return changed
+    if (memoized.isEmpty()) return changed
+    val pending = IntArray(memoized.size) { -(memoized[it] + 1) }
+    return changed?.plus(pending) ?: pending
+  }
+
+  /**
+   * Under `compiledUntilEdited`, the calls interpreted code makes that run compiled instead ([CompiledUntilEditedCalls],
+   * #91), or null with the option off. [step] asks it before [invokeStatic] and [invokeWithReceiver], not
+   * inside them: those two are compiled with `interpret` inlined into them, close to the JIT's inlining budget, and any
+   * growth there made every interpreted call slower with the option off. Read when the interpreter is built, so a shell
+   * decides the option before it builds the dispatcher (both do).
+   */
+  private val compiledCalls: CompiledUntilEditedCalls? =
+    if (CompiledUntilEdited.enabled) CompiledUntilEditedCalls(this, classTable, artBridge) else null
+
+  // For [CompiledUntilEditedCalls]: the private helpers stay private, so their own bytecode is what it was.
+  internal fun popArgsForCompiledCall(params: List<String>, frame: Frame): Array<Any?> = popArgsBoxed(params, frame)
+
+  internal fun pushCompiledCallResult(returnDesc: String, value: Any?, frame: Frame) = pushReturnValue(returnDesc, value, frame)
+
+  internal fun invokeCompiled(
+    opcode: Int,
+    owner: String,
+    name: String,
+    desc: String,
+    receiver: Any?,
+    args: Array<Any?>,
+    returnDesc: String,
+  ): Any? = invokeArtOrIgnoreUnknown(opcode, owner, name, desc, receiver, args, returnDesc)
+
+  internal fun compositeKeyHashOf(composer: Any?): Long = composerCompositeKeyHash(composer)
+
+  internal fun resolveInterpreted(start: InterpretedClass, nameAndDesc: String): Pair<InterpretedClass, MethodNode>? =
+    walkInterpreterDispatch(start, nameAndDesc)
+
+  internal fun invokeWithReceiverFromCompiledCalls(node: MethodInsnNode, method: MethodNode, frame: Frame, opcode: Int) =
+    invokeWithReceiver(node, method, frame, opcode)
+
+  internal fun composerEmpty(): Any? = composerEmptySentinel()
+
+  /**
+   * Makes [frame]'s pending first-pass ordinals real when this body instance is the first to claim
+   * [firstInterpretedPass], or drops them when it already did.
+   */
+  internal fun claimFirstPass(frame: Frame, method: MethodNode, instanceKey: Long) {
+    val ords = frame.cacheReinitOrdinals ?: return
+    if (ords.none { it < 0 }) return
+    val claimed = firstInterpretedPass?.claim(method, instanceKey) == true
+    val out = ords.filter { it >= 0 || claimed }.map { if (it >= 0) it else -(it + 1) }
+    frame.cacheReinitOrdinals = if (out.isEmpty()) null else out.toIntArray()
+  }
+
+  /**
+   * The [hotReloadCacheReinit] value for a reload: [ordinals] (the slots whose initializer changed) plus [pass] merged
+   * with the pass still armed, which an earlier reload or a warm-up armed and whose recompose may not have run yet.
+   */
+  fun reinitWith(ordinals: Map<Any, IntArray>?, pass: FirstInterpretedPass?): Map<Any, IntArray>? {
+    val armed = firstInterpretedPass
+    val merged = pass?.after(armed) ?: armed ?: return ordinals
+    return FirstPassReinit(ordinals ?: emptyMap(), merged)
+  }
+
+  /**
    * For a reload that re-creates groups: recorded `remember {}` values,
    * `identity -> (compositeKeyHash -> values[ordinal])`, a frozen copy of
    * [recordedCacheValuesByIdentity]. When a re-created group's body re-runs, the interpreter writes
@@ -587,6 +721,7 @@ internal class StackInterpreter(
    */
   private val rememberedValueOrdinalCache: MutableMap<MethodNode, Map<MethodInsnNode, Int>> =
     java.util.Collections.synchronizedMap(java.util.WeakHashMap())
+
   private val updateRememberedValueOrdinalCache: MutableMap<MethodNode, Map<MethodInsnNode, Int>> =
     java.util.Collections.synchronizedMap(java.util.WeakHashMap())
 
@@ -749,7 +884,7 @@ internal class StackInterpreter(
         null
       } else {
         val id: Any = functionKeyMetaKeyOf(method) ?: owner.internalName
-        if (cacheReinit != null) frame.cacheReinitOrdinals = cacheReinit[id]
+        if (cacheReinit != null) frame.cacheReinitOrdinals = reinitOrdinals(cacheReinit, id, owner, method)
         if (cacheRestore != null) {
           // The per-instance array is picked at the first intercepted `rememberedValue`
           // (`selectCacheRestoreForInstance`), because the composite key hash is only meaningful
@@ -1040,7 +1175,8 @@ internal class StackInterpreter(
       // ─── Method invocation ───────────────────────────────────────────────
       INVOKEVIRTUAL, INVOKESPECIAL, INVOKEINTERFACE -> {
         val call = node as MethodInsnNode
-        invokeWithReceiver(call, method, frame, op)
+        val calls = compiledCalls
+        if (calls == null || !calls.callWithReceiver(owner, call, method, frame, op)) invokeWithReceiver(call, method, frame, op)
         // The method-entry read subscribed the caller's scope; a restartable composable's own scope
         // exists only once this call returns. Without this second read a bump re-runs the caller,
         // the caller passes unchanged arguments, and the edited body skips.
@@ -1048,7 +1184,11 @@ internal class StackInterpreter(
           Interpreter.observeCodeInOwnScope(owner, method)
         }
       }
-      INVOKESTATIC -> invokeStatic(node as MethodInsnNode, method, frame)
+      INVOKESTATIC -> {
+        val call = node as MethodInsnNode
+        val calls = compiledCalls
+        if (calls == null || !calls.callStatic(call, frame)) invokeStatic(call, method, frame)
+      }
       INVOKEDYNAMIC -> invokeDynamic(node as InvokeDynamicInsnNode, frame)
 
       // ─── Field access ────────────────────────────────────────────────────

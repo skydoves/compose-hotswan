@@ -281,6 +281,24 @@ public object HotSwanRoot {
     return dispatcher.registerBaseline(bytes).also { noteBaselineRegistered(it, bytes.size) }
   }
 
+  /**
+   * Decides [CompiledUntilEdited] for this process from what the build packaged at
+   * `assets/`[CompiledUntilEdited.OPTIONS_PATH] (packaged only with the option on, so absent means off), which
+   * `adb shell setprop debug.hotswan.compiledUntilEdited true|false` overrides. An unreadable asset is logged and counts
+   * as absent.
+   */
+  internal fun decideCompiledUntilEdited(assets: android.content.res.AssetManager) {
+    val text = try {
+      assets.open(CompiledUntilEdited.OPTIONS_PATH).use { it.readBytes().decodeToString() }
+    } catch (_: java.io.FileNotFoundException) {
+      null
+    } catch (e: Exception) {
+      HotLog.w(TAG, "could not read assets/${CompiledUntilEdited.OPTIONS_PATH}; compiledUntilEdited counts as unset: $e")
+      null
+    }
+    CompiledUntilEdited.decide(text?.let(CompiledUntilEdited::packagedValue), "assets/${CompiledUntilEdited.OPTIONS_PATH}")
+  }
+
   /** Process-singleton socket server, started lazily on first dispatcher creation. */
   @Volatile
   private var server: HotSwanV2Server? = null
@@ -489,6 +507,9 @@ public fun Application.installInterpreterBaseline() {
   // instrumented code runs as compiled, as without HotSwan.
   if (!HotSwanRoot.servesThisProcess(classLoader)) return
   HotSwanRoot.assertBoundaryApiPresent(classLoader)
+  // Before the dispatcher is published: from then on every rewritten method asks [Interpreter.dispatchReady], whose
+  // answer this decides (#91).
+  HotSwanRoot.decideCompiledUntilEdited(assets)
   val dispatcher = HotSwanRoot.dispatcherForApplication(this)
   // Digest lookups for classes the APK ships no baseline bytes for; read on first use.
   dispatcher.classTable.setInstallDigestProbe(InstalledDigestIndex.probe(assets))

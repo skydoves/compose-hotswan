@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## 2.4.3
+
+2.4.3 fixes `assembleRelease` in builds where AGP instruments your libraries' classes, which 2.4.2
+broke, and the build failures and wrong results reported on 2.4.2: `allWarningsAsErrors`, Compose
+Multiplatform 1.13 from Xcode, a Service in its own process, local unit tests with MockK or
+Robolectric. It adds `compiledUntilEdited`, which keeps code that runs every frame at compiled speed
+until you edit it, `iosEnabled = false` for apps that hot reload only on Android or Desktop, and
+`--gradle-arg` for the CLI.
+
+### Upgrading
+
+- **Update the IDE plugin and the Gradle plugin together, then run your app once before your first
+  save.** With Gradle isolated projects, update the settings plugin to the same version too. As since
+  2.2.0, a structural save into an app another HotSwan version built is refused before anything is
+  applied, with a message saying to run the app once.
+- **If you pinned ASM in your build script to get `assembleRelease` working on 2.4.2, remove the pin.**
+  HotSwan no longer changes the ASM version your other Gradle plugins get.
 
 ### New
 

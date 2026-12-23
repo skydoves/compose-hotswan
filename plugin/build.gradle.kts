@@ -90,6 +90,25 @@ intellijPlatform {
     // heading stops naming `VERSION_NAME`. `patchPluginXml` writes `<change-notes>` from here, so plugin.xml
     // carries no copy.
     changeNotes = """
+      <h3>2.4.3</h3>
+      <p>2.4.3 fixes release builds that 2.4.2 broke and the issues reported on 2.4.2, and adds an option that keeps
+      code running every frame at compiled speed.</p>
+      <ul>
+      <li><b>Update the IDE plugin and the Gradle plugin together,</b> then run your app once before your first
+      save. With Gradle isolated projects, update the settings plugin too.</li>
+      <li><b>Fixed release builds:</b> <code>assembleRelease</code> works again where AGP instruments your libraries'
+      classes (Firebase Performance, for example). HotSwan no longer changes the ASM version your other Gradle
+      plugins get.</li>
+      <li><b>New:</b> <code>compiledUntilEdited = true</code> runs your code compiled until you edit it, so a
+      <code>Canvas</code> or <code>drawWithCache</code> block keeps its frame rate. <code>iosEnabled = false</code>
+      builds the iOS targets without HotSwan. The CLI takes <code>--gradle-arg</code>.</li>
+      <li><b>Fixed build failures:</b> <code>allWarningsAsErrors</code>, <code>tailrec</code> on Kotlin 2.5, and
+      Compose Multiplatform 1.13 apps built from Xcode.</li>
+      <li><b>Fixed wrong results:</b> a Service in its own process no longer takes hot reload away from your screen,
+      an edit HotSwan cannot reach reads as not hot reloadable instead of applied, local unit tests run your code
+      compiled (MockK, Robolectric), and an override in a class HotSwan does not interpret runs.</li>
+      <li><b>In the IDE:</b> a restart starts your app, not LeakCanary.</li>
+      </ul>
       <h3>2.4.2</h3>
       <p>2.4.2 fixes the build failures, launch crashes and wrong results reported on 2.4.1.</p>
       <ul>

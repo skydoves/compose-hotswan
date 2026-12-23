@@ -101,8 +101,8 @@ hotswan reload          # pushes the edit and compares the screen before and aft
 ```
 
 If your build applies HotSwan only behind a Gradle property, pass it to every build the CLI starts with
-`--gradle-arg -Pyour.property=true`, or list it under `"gradleArgs"` in `.hotswan/cli/config.json`. Both come in
-the next release; the 2.4.2 CLI does not have them.
+`--gradle-arg -Pyour.property=true`, or list it under `"gradleArgs"` in `.hotswan/cli/config.json`. Both need
+the 2.4.3 CLI or newer.
 
 - **A verdict for every save.** `hotswan reload` says whether the edit was applied and reached the screen,
   with before, after and diff screenshots. A compile error is printed as `file:line:column`, and any other
@@ -132,7 +132,7 @@ Add the plugin to your version catalog:
 ```toml
 # gradle/libs.versions.toml
 [plugins]
-hotswan-compiler = { id = "com.github.skydoves.compose.hotswan.compiler", version = "2.4.2" }
+hotswan-compiler = { id = "com.github.skydoves.compose.hotswan.compiler", version = "2.4.3" }
 ```
 
 Register it in the root build script without applying it:
@@ -176,7 +176,7 @@ plugin:
 ```kotlin
 // settings.gradle.kts
 plugins {
-  id("com.github.skydoves.compose.hotswan.settings") version "2.4.2"
+  id("com.github.skydoves.compose.hotswan.settings") version "2.4.3"
 }
 ```
 
@@ -217,8 +217,8 @@ Apply the plugin to the module that owns each app:
 
 If you hot reload only on Android or Desktop, set `iosEnabled = false` in the module you applied the
 plugin to: the iOS targets of every module HotSwan reaches then build as they do without HotSwan (see
-[Configuration](#configuration)). `iosEnabled` comes in the next release: 2.4.2 does not have it, so
-there the option does not compile and `-Photswan.iosEnabled=false` is ignored.
+[Configuration](#configuration)). `iosEnabled` needs 2.4.3 or newer: before it, the option does not
+compile and `-Photswan.iosEnabled=false` is ignored.
 
 See the [Kotlin Multiplatform guide](https://hotswan.dev/docs/kotlin-multiplatform) for a complete
 walkthrough.
@@ -235,9 +235,9 @@ hotSwanCompiler {
   literalPatching = true        // literal-only edits take the fast path
   instrumentObjects = true      // top-level `object` declarations reload
   desktopEnabled = true         // instrument Compose Desktop (JVM) compilations
-  iosEnabled = true             // next release: false leaves the iOS targets as they are without HotSwan
+  iosEnabled = true             // false leaves the iOS targets as they are without HotSwan
   iosPromoteRemember = true     // iOS: serializable `remember` survives a full reload
-  compiledUntilEdited = false   // next release: code runs compiled until you edit it
+  compiledUntilEdited = false   // true: code runs compiled until you edit it
 
   exclude("com.example.legacy.*")
 }
@@ -250,9 +250,9 @@ hotSwanCompiler {
 | `literalPatching` | `true` | Wrap literals so a literal-only edit is patched without compiling. Turning it off sends literal edits through the normal reload. |
 | `instrumentObjects` | `true` | Make top-level `object` declarations, such as `object HomeScreen : Screen()`, reloadable. |
 | `desktopEnabled` | `true` | Instrument the JVM target of a Compose Multiplatform project so a desktop window reloads. It is instrumented only in builds that run the app, such as **Run**, `run` or `jvmRun`; packaging and publishing compile it without HotSwan. |
-| `iosEnabled` | `true` | Coming in the next release; 2.4.2 does not have it. When `false`, the iOS targets build as they do without HotSwan: no HotSwan runtime in the framework, no compiler pass or reload task, nothing added to the Xcode build. Android and Desktop still reload, so a Kotlin Multiplatform library HotSwan reaches for its Android target keeps a plain iOS framework. |
+| `iosEnabled` | `true` | Since 2.4.3. When `false`, the iOS targets build as they do without HotSwan: no HotSwan runtime in the framework, no compiler pass or reload task, nothing added to the Xcode build. Android and Desktop still reload, so a Kotlin Multiplatform library HotSwan reaches for its Android target keeps a plain iOS framework. |
 | `iosPromoteRemember` | `true` | On the iOS simulator, promote plain `remember` of serializable values to `rememberSaveable` so it survives a full reload. |
-| `compiledUntilEdited` | `false` | Coming in the next release; 2.4.2 does not have it. When `true`, instrumented code runs compiled until a reload changes it, so code that runs every frame keeps its speed. See [Code that runs every frame](#code-that-runs-every-frame). |
+| `compiledUntilEdited` | `false` | Since 2.4.3. When `true`, instrumented code runs compiled until a reload changes it, so code that runs every frame keeps its speed. See [Code that runs every frame](#code-that-runs-every-frame). |
 | `iosBundleId` | unset | Fallback bundle id for the iOS simulator delivery task when it cannot be derived. Leave it unset unless HotSwan asks for it. |
 | `strictManifestLint` | `false` | Deprecated, and has no effect: the manifest check it configures is not run by any build. It will be removed in a future major version. |
 | `exclude(...)` | none | Keep classes out of instrumentation by fully qualified name. A pattern ending in `.**` matches every class in that package and its subpackages (`com.example.legacy.**`), one ending in `.*` matches the classes directly in that package (`com.example.legacy.*`), and anything else must equal the class name (`com.example.legacy.OldScreen`). A wildcard anywhere else, as in `com.example.Legacy*`, is read literally and matches nothing. An excluded class compiles as it would without HotSwan, and edits to it need a rebuild. |
@@ -290,7 +290,7 @@ The `preview { }` block inside `hotSwanCompiler` configures `captureAllPreviews`
 By default every instrumented method runs in HotSwan's interpreter from launch, so code that runs on
 every frame, such as a `Canvas` or a `drawWithCache { onDrawBehind { } }` block, is many times slower
 than without HotSwan: a screen of animated canvases can drop from 60 to a few frames per second.
-`compiledUntilEdited = true` (from the next release; 2.4.2 does not have it) runs each class compiled
+`compiledUntilEdited = true` (since 2.4.3) runs each class compiled
 until a reload changes it. Measured on an API 34 emulator with 15 animated canvases, one canvas's draw
 block took about 30 µs with it, the same as without HotSwan, against about 1,700 µs without it.
 
@@ -349,7 +349,7 @@ reaches from there follows its `exclude(...)` patterns, `instrumentObjects`, `io
 `compiledUntilEdited`, the options that decide which classes and targets are instrumented and how
 they run, also a module that applies HotSwan itself. In a module's own block, `exclude(...)` adds
 patterns, and the other three override the inherited value (`iosEnabled` and `compiledUntilEdited`
-from the next release). A module that gets HotSwan another way
+since 2.4.3). A module that gets HotSwan another way
 (its own build file, a convention plugin, the settings plugin) and that Gradle configures before yours
 cannot wait for your `iosEnabled`; it warns and names the `gradle.properties` line to use. The
 other options, `debugOnly` included, apply to the module that sets them; the boolean ones take the
@@ -377,7 +377,7 @@ settings and a root `subprojects { }` block is not allowed, so put these options
 ```properties
 hotswan.excludePatterns=com.example.storage.**
 hotswan.instrumentObjects=false
-# Next release; 2.4.2 ignores them.
+# Since 2.4.3; earlier versions ignore them.
 hotswan.iosEnabled=false
 hotswan.compiledUntilEdited=true
 ```

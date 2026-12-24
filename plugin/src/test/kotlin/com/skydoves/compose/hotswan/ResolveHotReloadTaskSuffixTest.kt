@@ -158,17 +158,24 @@ class ResolveHotReloadTaskSuffixTest {
     assertEquals(HotReloadTaskSuffix.Resolved("DevDebug"), r)
   }
 
-  @Test fun `explicit unresolvable variant yields actionable error naming real candidates`() {
+  @Test fun `an explicit build type the flavors cannot complete names the real candidates`() {
     val r = resolveHotReloadTaskSuffix(
-      buildScriptText = flavoredAppAndroid,
+      buildScriptText = """
+        android {
+          productFlavors {
+            create("dev") { dimension = "network" }
+            create("prod") { dimension = "network" }
+          }
+        }
+      """.trimIndent(),
       isAgpKmpLibrary = false,
-      explicitVariant = "qaStaging",
+      explicitVariant = "debug",
       buildTypeCap = "Debug",
       modulePath = ":app-android",
     )
     assertTrue(r is HotReloadTaskSuffix.Ambiguous)
     val msg = (r as HotReloadTaskSuffix.Ambiguous).message
-    assertTrue(msg.contains("qaStaging"))
+    assertTrue(msg.contains("'debug'"))
     assertTrue(msg.contains("devDebug"))
     assertTrue(msg.contains("devRelease"))
     assertTrue(msg.contains("prodDebug"))
@@ -176,6 +183,81 @@ class ResolveHotReloadTaskSuffixTest {
     assertTrue(msg.contains(":app-android"))
     assertTrue(msg.contains("Build variant"))
     assertTrue(msg.contains("auto-detect"))
+  }
+
+  // Issue #106: the variants a build script shows are not all the variants. A name they do not contain goes to
+  // Gradle as written; if no such task exists, Gradle's failure lists the module's real reload tasks.
+  @Test fun `a name the build script does not show goes to Gradle as written`() {
+    val r = resolveHotReloadTaskSuffix(
+      buildScriptText = flavoredAppAndroid,
+      isAgpKmpLibrary = false,
+      explicitVariant = "qaStaging",
+      buildTypeCap = "Debug",
+      modulePath = ":app-android",
+    )
+    assertEquals(HotReloadTaskSuffix.Resolved("QaStaging"), r)
+  }
+
+  @Test fun `a flavored variant whose flavors a convention plugin declares is used as written`() {
+    // The reporter's `app/build.gradle.kts`: flavors come from `build-logic`, so the script shows debug and release only.
+    val r = resolveHotReloadTaskSuffix(
+      buildScriptText = """
+        plugins {
+          alias(libs.plugins.myorg.android.application)
+        }
+
+        android {
+          buildTypes {
+            debug { isDefault = true }
+            release { }
+          }
+        }
+      """.trimIndent(),
+      isAgpKmpLibrary = false,
+      explicitVariant = "BrandUsGoogleProductionDebug",
+      buildTypeCap = "Debug",
+      modulePath = ":app",
+    )
+    assertEquals(HotReloadTaskSuffix.Resolved("BrandUsGoogleProductionDebug"), r)
+  }
+
+  @Test fun `a variant of two flavor dimensions is used as written`() {
+    val r = resolveHotReloadTaskSuffix(
+      buildScriptText = """
+        android {
+          flavorDimensions += listOf("tier", "env")
+          productFlavors {
+            create("free") { dimension = "tier" }
+            create("paid") { dimension = "tier" }
+            create("staging") { dimension = "env" }
+            create("prod") { dimension = "env" }
+          }
+        }
+      """.trimIndent(),
+      isAgpKmpLibrary = false,
+      explicitVariant = "freeStagingDebug",
+      buildTypeCap = "Debug",
+      modulePath = ":app",
+    )
+    assertEquals(HotReloadTaskSuffix.Resolved("FreeStagingDebug"), r)
+  }
+
+  @Test fun `a flavor that starts with an uppercase letter keeps its case`() {
+    val r = resolveHotReloadTaskSuffix(
+      buildScriptText = """
+        android {
+          productFlavors {
+            create("BRANDOne") { dimension = "brand" }
+            create("BRANDTwo") { dimension = "brand" }
+          }
+        }
+      """.trimIndent(),
+      isAgpKmpLibrary = false,
+      explicitVariant = "BRANDTwoDebug",
+      buildTypeCap = "Debug",
+      modulePath = ":app",
+    )
+    assertEquals(HotReloadTaskSuffix.Resolved("BRANDTwoDebug"), r)
   }
 
   @Test fun `explicit bare build type on non-flavored app stays plain build type`() {

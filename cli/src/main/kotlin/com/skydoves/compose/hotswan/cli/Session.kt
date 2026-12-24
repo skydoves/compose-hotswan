@@ -305,7 +305,10 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
     val ws = requireWorkspace()
     val cached = ws.cachedModel()
     val gradleArgs = userGradleArgs()
-    if (!refresh && cached != null && cached.second == Fingerprint.of(root, cached.first, gradleArgs = gradleArgs)) {
+
+    // One key for the check and the save: the discovery run inherits this process's environment (#107).
+    fun key(model: ProjectModel) = Fingerprint.of(root, model, gradleArgs = gradleArgs, environment = System.getenv())
+    if (!refresh && cached != null && cached.second == key(cached.first)) {
       cachedModel = cached.first
       return cached.first
     }
@@ -355,7 +358,7 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
     }
     val model = ProjectModel.parse(result.readText())
     result.delete()
-    ws.saveModel(model, Fingerprint.of(root, model, gradleArgs = gradleArgs))
+    ws.saveModel(model, key(model))
     out.debug("discovered ${model.modules.size} module(s) in ${formatMs(run.elapsedMs)}")
     cachedModel = model
     return model

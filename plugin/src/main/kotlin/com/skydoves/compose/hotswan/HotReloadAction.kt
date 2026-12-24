@@ -101,12 +101,13 @@ class HotReloadAction : AnAction(), com.intellij.openapi.project.DumbAware {
 
           override fun run(indicator: ProgressIndicator) {
             val log: (String) -> Unit = { indicator.text2 = it }
-            val routed = service.routeFileForManualReload(activeFilePath, preferOwningModule = false, log)
+            val route = service.routeFileForManualReload(activeFilePath, preferOwningModule = false, log)
+            val routed = route.modules.firstOrNull()
             if (routed == null) {
-              notifyNoModule(project)
+              notifyNoModule(project, route.noAndroidModuleReason())
               return
             }
-            val owning = service.routeFileForManualReload(activeFilePath, preferOwningModule = true, log)
+            val owning = service.routeFileForManualReload(activeFilePath, preferOwningModule = true, log).modules.firstOrNull()
             queueManualReload(project, service, routed, owning, owning, activeFilePath)
             queued = true
           }
@@ -134,11 +135,12 @@ class HotReloadAction : AnAction(), com.intellij.openapi.project.DumbAware {
     }
   }
 
-  private fun notifyNoModule(project: com.intellij.openapi.project.Project) {
+  /** [gradleReason] is what Gradle said when the routing asked it ([ChangedFilesRoute.noAndroidModuleReason]). */
+  private fun notifyNoModule(project: com.intellij.openapi.project.Project, gradleReason: String? = null) {
     HotSwanNotifier.error(
       project,
       "HotSwan: couldn't determine a hot-reload-enabled Gradle module for the active file. " +
-        "Set it in Settings → Tools → Compose HotSwan → 'Gradle module path' (e.g. ':feature:home').",
+        (gradleReason ?: "Set it in Settings → Tools → Compose HotSwan → 'Gradle module path' (e.g. ':feature:home')."),
     )
   }
 

@@ -112,12 +112,23 @@ internal object GradleDiscovery {
    * build script, and every source of `buildSrc`, `build-logic`, `gradle/build-logic` and the other builds the
    * settings include ([includedBuildDirs]; convention plugins decide which modules apply HotSwan). Whether the run
    * would be isolated is part of it too: the user's own `gradle.properties` can switch that without touching the
-   * project.
+   * project. So is [environment], the Environment Variables setting every HotSwan Gradle run gets: a build that applies
+   * HotSwan behind a property reads it from `ORG_GRADLE_PROJECT_<name>`, and a description read before that variable
+   * was set lists no module with HotSwan (#107).
    */
-  fun fingerprint(baseDir: File, modules: List<DiscoveredModule>, isolatedProjects: Boolean): String {
+  fun fingerprint(
+    baseDir: File,
+    modules: List<DiscoveredModule>,
+    isolatedProjects: Boolean,
+    environment: Map<String, String> = emptyMap(),
+  ): String {
     val files = inputFiles(baseDir, modules)
     val digest = MessageDigest.getInstance("SHA-256")
     digest.update(byteArrayOf(if (isolatedProjects) 1 else 0))
+    for ((name, value) in environment.toSortedMap()) {
+      digest.update("$name=$value".toByteArray())
+      digest.update(byteArrayOf(0))
+    }
     for (f in files) {
       digest.update(f.path.toByteArray())
       if (f.isFile) digest.update("${f.lastModified()}:${f.length()}".toByteArray()) else digest.update(byteArrayOf(0))
@@ -162,16 +173,89 @@ internal object GradleDiscovery {
   }
 
   /**
-   * Whether the build turns on Gradle isolated projects: `org.gradle.unsafe.isolated-projects` in the user's
-   * `gradle.properties` (which wins, as in Gradle) or the project's.
+   * Whether the build turns on Gradle isolated projects, read as Gradle reads it (measured on 9.5.1 to 9.9.3,
+   * #107): `org.gradle.unsafe.isolated-projects`, and from Gradle 9.7 `org.gradle.isolated-projects` as
+   * well, which 9.6.1 and older ignore. Each name is taken from the user's `gradle.properties` before the project's,
+   * and `false` under either name turns isolation off.
    */
   fun usesIsolatedProjects(
     baseDir: File,
     userHome: File = File(System.getenv("GRADLE_USER_HOME") ?: (System.getProperty("user.home") + "/.gradle")),
   ): Boolean {
-    fun read(dir: File): String? = File(dir, "gradle.properties").takeIf { it.isFile }?.let { file ->
-      java.util.Properties().apply { file.inputStream().use { load(it) } }.getProperty("org.gradle.unsafe.isolated-projects")
+    fun read(dir: File, name: String): String? = File(dir, "gradle.properties").takeIf { it.isFile }?.let { file ->
+      java.util.Properties().apply { file.inputStream().use { load(it) } }.getProperty(name)
     }
-    return (read(userHome) ?: read(baseDir))?.trim().equals("true", ignoreCase = true)
+    val names = listOf("org.gradle.unsafe.isolated-projects") +
+      if (gradleReadsIsolatedProjectsName(baseDir)) listOf("org.gradle.isolated-projects") else emptyList()
+    val values = names.mapNotNull { name -> (read(userHome, name) ?: read(baseDir, name))?.trim() }
+    return values.isNotEmpty() && values.all { it.equals("true", ignoreCase = true) }
+  }
+
+  /**
+   * Whether the wrapper's Gradle reads `org.gradle.isolated-projects`: 9.7 and later. A wrapper whose version cannot be
+   * read is taken to be a current one.
+   */
+  fun gradleReadsIsolatedProjectsName(baseDir: File): Boolean {
+    val wrapper = File(baseDir, "gradle/wrapper/gradle-wrapper.properties").takeIf { it.isFile } ?: return true
+    val url = runCatching {
+      java.util.Properties().apply { wrapper.inputStream().use { load(it) } }.getProperty("distributionUrl")
+    }.getOrNull() ?: return true
+    val (major, minor) = Regex("""gradle-(\d+)\.(\d+)""").find(url.substringAfterLast('/'))?.destructured ?: return true
+    return major.toInt() > 9 || (major.toInt() == 9 && minor.toInt() >= 7)
+  }
+
+  /**
+   * Why Gradle's description gives an Android edit no module ([route] returned nothing), or `null` when it does not
+   * say. The application modules Gradle reports either lack HotSwan's reload task in the IDE's Gradle runs, or are
+   * several, which leaves the choice to the user. Both used to read "apply the plugin" (#107).
+   */
+  fun noAndroidRouteReason(modules: List<DiscoveredModule>): String? {
+    val apps = modules.filter { it.path != ":" && it.isAndroidApp }
+    if (apps.isEmpty()) return null
+    val reloadable = apps.filter { it.androidReloadTasks.isNotEmpty() }
+    fun names(list: List<DiscoveredModule>) =
+      list.take(4).joinToString(", ") { "`${it.path}`" } + if (list.size > 4) " and ${list.size - 4} more" else ""
+    val applied = apps.filter { HOTSWAN_PLUGIN_ID in it.plugins }
+    return when {
+      reloadable.size > 1 ->
+        "Gradle reports ${reloadable.size} application modules with a HotSwan reload task (${names(reloadable)}), so " +
+          "the edit could go to any of them. Set Settings → Tools → Compose HotSwan → 'Gradle module path' to the one " +
+          "you run."
+      reloadable.isNotEmpty() -> null
+      // HotSwan adds `hotReload<Variant>` only for a debuggable variant it instruments, so it can be applied without one.
+      applied.isNotEmpty() ->
+        "Gradle reports ${names(applied)} with HotSwan applied but no HotSwan reload task in the Gradle runs HotSwan " +
+          "starts: HotSwan adds one for each debuggable variant it instruments, and found none there."
+      else ->
+        "Gradle reports ${names(apps)} without a HotSwan reload task in the Gradle runs HotSwan starts, so the plugin " +
+          "is not applied there. Apply `$HOTSWAN_PLUGIN_ID` to the application module. If your build applies it " +
+          "only when a Gradle property is set, add `ORG_GRADLE_PROJECT_<property>=<value>` to Settings → Tools → " +
+          "Compose HotSwan → Environment Variables: every Gradle run HotSwan starts reads those, the one that asks " +
+          "Gradle which module reloads included."
+    }
+  }
+}
+
+/**
+ * Where [HotReloadService]'s routing sends the changed files ([modules]), and what Gradle said when the build scripts
+ * did not settle it: [gradle] is the description that routed them, `null` when Gradle was not asked or gave no answer
+ * ([gradleUnanswered]).
+ */
+internal class ChangedFilesRoute(
+  val modules: Set<String>,
+  val gradle: List<DiscoveredModule>? = null,
+  val gradleUnanswered: Boolean = false,
+) {
+  /**
+   * Why an Android edit has no module, from the same read that routed it, or `null` when Gradle was not asked
+   * (#107: "apply the plugin" was the answer to all three).
+   */
+  fun noAndroidModuleReason(): String? = when {
+    gradle != null -> GradleDiscovery.noAndroidRouteReason(gradle)
+    gradleUnanswered ->
+      "The build scripts do not show which module reloads it, and asking Gradle gave no answer: the HotSwan log shows " +
+        "why (`./gradlew help` must succeed in this project). Until it does, set Settings → Tools → Compose HotSwan → " +
+        "'Gradle module path' to the application module that applies `${GradleDiscovery.HOTSWAN_PLUGIN_ID}`."
+    else -> null
   }
 }

@@ -132,8 +132,7 @@ internal object CrossModuleArtifacts {
   ) {
     val name = "hotswanCrossModule" + targetName.capitalized() + compilationName.capitalized()
     if (project.configurations.findByName(name) != null) return
-    val source = listOf("${compilationName}RuntimeElements", "${targetName}RuntimeElements")
-      .map { it.replaceFirstChar(Char::lowercase) }
+    val source = runtimeElementsNames(targetName, compilationName)
       .firstNotNullOfOrNull { project.configurations.findByName(it) }
     project.configurations.create(name) { config ->
       config.isCanBeConsumed = true
@@ -147,6 +146,18 @@ internal object CrossModuleArtifacts {
       requestHotSwan(project, config.attributes, mirrorChannel(leg))
     }
   }
+
+  /**
+   * The names [publish] copies attributes from, as AGP and the Kotlin plugin spell them. AGP keeps a variant's case
+   * (flavor `BRANDOne` gives `BRANDOneDebugRuntimeElements`), so only the unnamed target is lowercased into
+   * `runtimeElements`. Lowercasing every name found no configuration for such a variant, and its mirrors in two
+   * flavors then carried the same attributes, which Gradle refuses (#108).
+   */
+  internal fun runtimeElementsNames(targetName: String, compilationName: String): List<String> =
+    listOf(
+      "${compilationName}RuntimeElements",
+      if (targetName.isEmpty()) "runtimeElements" else "${targetName}RuntimeElements",
+    )
 
   /**
    * Publishes one application variant's id, for the push of every module in the build to authorise against. One

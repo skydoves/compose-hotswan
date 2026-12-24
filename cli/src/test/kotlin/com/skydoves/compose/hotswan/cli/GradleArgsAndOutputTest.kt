@@ -114,6 +114,20 @@ class GradleArgsAndOutputTest {
     assertNotEquals(withProperty, Fingerprint.of(root, null, isolated = false, gradleArgs = listOf("-Plts.hotswan=false")))
   }
 
+  @Test
+  fun `the cached project read is read again when a Gradle property variable changes`() {
+    val root = project()
+    val none = Fingerprint.of(root, null, isolated = false)
+    val withProperty = Fingerprint.of(root, null, isolated = false, environment = mapOf("ORG_GRADLE_PROJECT_lts.hotswan" to "true"))
+    assertNotEquals("ORG_GRADLE_PROJECT_ variables are Gradle properties (#107)", none, withProperty)
+    assertNotEquals(withProperty, Fingerprint.of(root, null, isolated = false, environment = mapOf("ORG_GRADLE_PROJECT_lts.hotswan" to "false")))
+    assertEquals(
+      "any other variable is not part of the key",
+      none,
+      Fingerprint.of(root, null, isolated = false, environment = mapOf("PATH" to "/usr/bin", "TERM" to "xterm")),
+    )
+  }
+
   private fun project(): File = tmp.newFolder("p").also { File(it, "settings.gradle.kts").writeText("rootProject.name = \"p\"\n") }
 
   private fun session(root: File, vararg tokens: String): Session {

@@ -4,8 +4,8 @@
 
 2.4.3 fixes `assembleRelease` in builds where AGP instruments your libraries' classes, which 2.4.2
 broke, and the build failures and wrong results reported on 2.4.2: `allWarningsAsErrors`, Compose
-Multiplatform 1.13 from Xcode, a Service in its own process, local unit tests with MockK or
-Robolectric. It adds `compiledUntilEdited`, which keeps code that runs every frame at compiled speed
+Multiplatform 1.13 from Xcode, product flavors that start with an uppercase letter, a Service in its own
+process, local unit tests with MockK or Robolectric. It adds `compiledUntilEdited`, which keeps code that runs every frame at compiled speed
 until you edit it, `iosEnabled = false` for apps that hot reload only on Android or Desktop, and
 `--gradle-arg` for the CLI.
 
@@ -98,6 +98,12 @@ until you edit it, `iosEnabled = false` for apps that hot reload only on Android
   is fine. The rewritten function now gives up `tailrec`, and the compiled copy it runs when there is nothing to
   interpret keeps it, so a deep recursion still loops. `-Photswan.keepCompiledBodies=false` failed the same way and is
   fixed too.
+- **Product flavors that start with an uppercase letter no longer fail the build.** HotSwan publishes each variant of a
+  library for the app to resolve, with the variant's attributes copied from AGP's configuration for it. It looked that
+  configuration up with its first letter lowercased, so with flavors such as `BRANDOne` and `BRANDTwo` it found
+  nothing, both flavors' variants carried the same attributes, and Gradle failed the app's build with `Consumable
+  configurations with identical capabilities within a project ... must have unique attributes`. Flavors that start
+  with a lowercase letter were not affected.
 - **An app on Compose Multiplatform 1.13 builds from Xcode, with the iOS reload delta tier on.** HotSwan's iOS runtime
   is built against Compose Multiplatform 1.11 so that it never moves your version, and its klib names every library it
   was compiled against, among them `ui-uikit-cinterop-utils`, which 1.13 renamed to `ui-uikit-cinterop-objcUtils`.
@@ -179,6 +185,11 @@ until you edit it, `iosEnabled = false` for apps that hot reload only on Android
 - **`hotswan reload` shows a run's folder correctly on Windows.** The line with the screenshots printed
   `.hotswan/C:\path\to\project\.hotswan\runs\...` because it looked for `.hotswan/` with a forward slash; it now
   prints `.hotswan/runs/<id>` on every platform.
+- **`hotswan` reads your project again when an `ORG_GRADLE_PROJECT_` variable changes.** The CLI keeps what Gradle
+  says about your project until a build file changes. A build that applies HotSwan only when a Gradle property is set,
+  given as an `ORG_GRADLE_PROJECT_<name>` environment variable, kept the answer of a run without it, with no module to
+  reload. It also reads `org.gradle.isolated-projects`, which Gradle 9.7 and later take besides
+  `org.gradle.unsafe.isolated-projects`, as Gradle does.
 
 ### In the IDE
 
@@ -187,6 +198,18 @@ until you edit it, `iosEnabled = false` for apps that hot reload only on Android
   relaunch after the install took the system chooser's name for the app's launcher activity, so it
   opened the chooser instead of the app. Both now pick the activity the way the CLI does, an Android
   TV app's `LEANBACK_LAUNCHER` activity included, and say so in the log when the device lists none.
+- **A Build variant the build script does not show is used as you wrote it.** The IDE checked the Build variant
+  setting against the variants it found in the module's build script and refused any other as incomplete, so flavors
+  that a convention plugin declares, or a variant of two flavor dimensions, never reached Gradle. A partial name the
+  script does resolve, such as `dev` or `debug`, is still completed; any other name goes to Gradle, and when the
+  module has no reload task by that name, the failure says the Build variant setting names none of its variants.
+- **When no module can carry a save, the IDE says what Gradle reported.** Where the build scripts do not show which
+  module reloads a file, the IDE asks Gradle and keeps the answer until a build file changes. It now asks again when
+  HotSwan's Environment Variables change, so a build that applies HotSwan only when a Gradle property is set
+  (`ORG_GRADLE_PROJECT_<name>=true` there) is read with that property. And instead of "apply the plugin" for every
+  miss, the message names the application module Gradle reports without HotSwan's reload task, with the property
+  route, or the several modules that have one, with the 'Gradle module path' setting, or says that asking Gradle gave
+  no answer. `org.gradle.isolated-projects`, which Gradle reads from 9.7, counts as isolated projects too.
 
 ## 2.4.2
 

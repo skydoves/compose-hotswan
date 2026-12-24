@@ -41,6 +41,25 @@ class IsolatedProjectsDiscoveryTest {
     assertFalse(usesIsolatedProjects(dirWith(null), userHome = dirWith(null)))
   }
 
+  /**
+   * Gradle's own answer, measured with its "Isolated Projects is an incubating feature" notice on 9.5.1 to 9.9.3
+   * (#107): from 9.7 `org.gradle.isolated-projects` counts too, and a `false` under either name wins.
+   */
+  @Test fun `the newer property name counts from Gradle 9_7`() {
+    fun withWrapper(gradle: String, properties: String): File = dirWith(properties).also { dir ->
+      File(dir, "gradle/wrapper").mkdirs()
+      File(dir, "gradle/wrapper/gradle-wrapper.properties")
+        .writeText("distributionUrl=https\\://services.gradle.org/distributions/gradle-$gradle-bin.zip\n")
+    }
+    val newOn = "org.gradle.isolated-projects=true\n"
+    val unsafeOnNewOff = "org.gradle.unsafe.isolated-projects=true\norg.gradle.isolated-projects=false\n"
+    assertTrue(usesIsolatedProjects(withWrapper("9.7.1", newOn), userHome = dirWith(null)))
+    assertFalse("9.6.1 ignores it", usesIsolatedProjects(withWrapper("9.6.1", newOn), userHome = dirWith(null)))
+    assertTrue(usesIsolatedProjects(withWrapper("9.6.1", unsafeOnNewOff), userHome = dirWith(null)))
+    assertFalse(usesIsolatedProjects(withWrapper("9.9.3", unsafeOnNewOff), userHome = dirWith(null)))
+    assertTrue(usesIsolatedProjects(withWrapper("9.9.3", ""), userHome = dirWith(newOn)))
+  }
+
   @Test fun `the user's gradle properties win over the project's`() {
     assertFalse(
       usesIsolatedProjects(dirWith("org.gradle.unsafe.isolated-projects=true\n"), userHome = dirWith("org.gradle.unsafe.isolated-projects=false\n")),

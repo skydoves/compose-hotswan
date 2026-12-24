@@ -136,6 +136,158 @@ class GradleDiscoveryTest {
     assertNotEquals("a source package named `build` is source, not output", before, GradleDiscovery.fingerprint(root, emptyList(), isolatedProjects = false))
   }
 
+  /**
+   * Issue #107: a build that applies HotSwan only behind `-Pmyorg.hotReload`, set through HotSwan's Environment
+   * Variables as `ORG_GRADLE_PROJECT_myorg.hotReload=true`. This is Gradle 9.9.1's description of a fixture of the
+   * reporter's shape (convention plugins in `gradle/build-logic`, isolated projects on) read without that variable: the
+   * app has no reload task, so no module carries the edit.
+   */
+  private fun withoutTheProperty(root: File): List<DiscoveredModule> = listOf(
+    DiscoveredModule(":", root, emptyList(), emptyList()),
+    DiscoveredModule(
+      ":app",
+      File(root, "app"),
+      listOf("com.android.application", "org.jetbrains.kotlin.plugin.compose"),
+      listOf("installDebug", "installDebugAndroidTest"),
+    ),
+    DiscoveredModule(
+      ":feature:browse:ui",
+      File(root, "feature/browse/ui"),
+      listOf("com.android.library", "org.jetbrains.kotlin.plugin.compose", "com.github.skydoves.compose.hotswan.compiler"),
+      listOf("hotReloadDebug", "installDebugAndroidTest"),
+    ),
+  )
+
+  @Test fun `HotSwan's environment variables are part of the state`() {
+    val root = tmp.newFolder("build")
+    val modules = reporterBuild(root)
+    val none = GradleDiscovery.fingerprint(root, modules, isolatedProjects = false)
+    val set = GradleDiscovery.fingerprint(root, modules, false, mapOf("ORG_GRADLE_PROJECT_myorg.hotReload" to "true"))
+    assertNotEquals("a variable set after the first read reads the build again", none, set)
+    assertNotEquals(set, GradleDiscovery.fingerprint(root, modules, false, mapOf("ORG_GRADLE_PROJECT_myorg.hotReload" to "false")))
+    assertEquals(
+      "order is not state",
+      GradleDiscovery.fingerprint(root, modules, false, linkedMapOf("A" to "1", "B" to "2")),
+      GradleDiscovery.fingerprint(root, modules, false, linkedMapOf("B" to "2", "A" to "1")),
+    )
+  }
+
+  @Test fun `every description the service keeps is keyed by HotSwan's environment variables`() {
+    val src = repoFile("plugin/src/main/kotlin/com/skydoves/compose/hotswan/HotReloadService.kt").readText()
+    // Each call's own argument list, up to its matching parenthesis.
+    val calls = Regex("""GradleDiscovery\.fingerprint\(""").findAll(src).map { match ->
+      var depth = 1
+      var end = match.range.last + 1
+      while (depth > 0) {
+        when (src[end]) { '(' -> depth++; ')' -> depth-- }
+        end++
+      }
+      src.substring(match.range.last + 1, end - 1)
+    }.toList()
+    assertTrue("the service computes the key: $calls", calls.size >= 3)
+    assertTrue("a key without the variables: $calls", calls.all { it.trim().endsWith("environment") })
+  }
+
+  @Test fun `an app without HotSwan's reload task is named, with the route for a property`() {
+    val root = tmp.newFolder("build")
+    val modules = withoutTheProperty(root)
+    assertNull(GradleDiscovery.route(modules, File(root, "feature/browse/ui/src/main/kotlin/Browse.kt").path, false))
+    val reason = GradleDiscovery.noAndroidRouteReason(modules)!!
+    assertTrue(reason, reason.contains("`:app` without a HotSwan reload task"))
+    assertTrue(reason, reason.contains("ORG_GRADLE_PROJECT_"))
+    assertTrue(reason, reason.contains("Environment Variables"))
+    val message = noReloadModuleMessage(desktopOnly = false, gradleReason = reason)
+    assertTrue(message, message.endsWith(reason))
+    assertFalse("not the generic remedy as well: $message", message.contains("1-line apply"))
+  }
+
+  @Test fun `several apps with a reload task ask for the module path`() {
+    val root = tmp.newFolder("build")
+    val second = DiscoveredModule(":wearApp", File(root, "wearApp"), listOf("com.android.application"), listOf("hotReloadDebug"))
+    val reason = GradleDiscovery.noAndroidRouteReason(reporterBuild(root) + second)!!
+    assertTrue(reason, reason.contains("2 application modules"))
+    assertTrue(reason, reason.contains("`:androidApp`") && reason.contains("`:wearApp`"))
+    assertTrue(reason, reason.contains("Gradle module path"))
+  }
+
+  @Test fun `Gradle's description gives no reason where it routes or lists no app`() {
+    val root = tmp.newFolder("build")
+    assertNull("one app with a reload task routes", GradleDiscovery.noAndroidRouteReason(reporterBuild(root)))
+    assertNull(GradleDiscovery.noAndroidRouteReason(reporterBuild(root).filterNot { it.isAndroidApp }))
+    assertTrue(noReloadModuleMessage(desktopOnly = false, gradleReason = null).contains("apply the"))
+  }
+
+  @Test fun `an app with HotSwan applied but no reload task is not told to apply it`() {
+    val root = tmp.newFolder("build")
+    val modules = withoutTheProperty(root).map {
+      if (it.path == ":app") it.copy(plugins = it.plugins + GradleDiscovery.HOTSWAN_PLUGIN_ID) else it
+    }
+    val reason = GradleDiscovery.noAndroidRouteReason(modules)!!
+    assertTrue(reason, reason.contains("`:app` with HotSwan applied but no HotSwan reload task"))
+    assertFalse(reason, reason.contains("not applied"))
+  }
+
+  @Test fun `more than four apps are counted, not dropped`() {
+    val root = tmp.newFolder("build")
+    val apps = (1..6).map { DiscoveredModule(":app$it", File(root, "app$it"), listOf("com.android.application"), listOf("hotReloadDebug")) }
+    val reason = GradleDiscovery.noAndroidRouteReason(apps)!!
+    assertTrue(reason, reason.contains("6 application modules"))
+    assertTrue(reason, reason.contains("`:app4` and 2 more"))
+  }
+
+  @Test fun `the reason comes from the read that routed, or says the read gave no answer`() {
+    val root = tmp.newFolder("build")
+    assertNull("Gradle not asked", ChangedFilesRoute(emptySet()).noAndroidModuleReason())
+    val routedRead = ChangedFilesRoute(emptySet(), gradle = withoutTheProperty(root)).noAndroidModuleReason()!!
+    assertTrue(routedRead, routedRead.contains("`:app` without a HotSwan reload task"))
+    val unanswered = ChangedFilesRoute(emptySet(), gradleUnanswered = true).noAndroidModuleReason()!!
+    assertTrue(unanswered, unanswered.contains("asking Gradle gave no answer"))
+    assertTrue(unanswered, unanswered.contains("'Gradle module path'"))
+  }
+
+  @Test fun `a reload with no module says what the routing's read of Gradle said`() {
+    val service = repoFile("plugin/src/main/kotlin/com/skydoves/compose/hotswan/HotReloadService.kt").readText()
+    val body = service.substringAfter("fun runForFiles(").substringBefore("lastRefusedEdits = null")
+    assertTrue(body, body.contains("noReloadModuleMessage(desktopOnly, route.noAndroidModuleReason())"))
+    val routing = service.substringAfter("private fun routeChangedFiles(").substringBefore("@Volatile private var discovery")
+    assertTrue(routing, routing.contains("gradleUnanswered = true") && routing.contains("gradle = discovered"))
+    val action = repoFile("plugin/src/main/kotlin/com/skydoves/compose/hotswan/HotReloadAction.kt").readText()
+    assertTrue("the manual reload too", action.contains("notifyNoModule(project, route.noAndroidModuleReason())"))
+  }
+
+  /**
+   * Gradle's own answer, measured with its "Isolated Projects is an incubating feature" notice on 9.5.1, 9.6.1, 9.7.1,
+   * 9.8.1, 9.9.1 and 9.9.3 (#107). Each row: wrapper version, project properties, user properties.
+   */
+  @Test fun `isolated projects is read as Gradle reads it`() {
+    fun build(gradle: String?, project: String, user: String = ""): Boolean {
+      val root = tmp.newFolder()
+      File(root, "gradle.properties").writeText(project)
+      gradle?.let {
+        File(root, "gradle/wrapper").mkdirs()
+        File(root, "gradle/wrapper/gradle-wrapper.properties")
+          .writeText("distributionUrl=https\\://services.gradle.org/distributions/gradle-$it-bin.zip\n")
+      }
+      val home = tmp.newFolder().also { File(it, "gradle.properties").writeText(user) }
+      return GradleDiscovery.usesIsolatedProjects(root, userHome = home)
+    }
+    val unsafeOn = "org.gradle.unsafe.isolated-projects=true\n"
+    val newOn = "org.gradle.isolated-projects=true\n"
+    assertTrue(build("9.5.1", unsafeOn))
+    assertFalse("9.6.1 ignores the new name", build("9.6.1", newOn))
+    assertTrue("9.7.1 reads it", build("9.7.1", newOn))
+    assertTrue(build("9.9.3", newOn))
+    assertTrue("9.6.1 ignores a false under the new name", build("9.6.1", unsafeOn + "org.gradle.isolated-projects=false\n"))
+    assertFalse("from 9.7 a false under either name wins", build("9.9.3", unsafeOn + "org.gradle.isolated-projects=false\n"))
+    assertFalse(build("9.9.3", newOn + "org.gradle.unsafe.isolated-projects=false\n"))
+    assertFalse(build("9.9.3", newOn, user = "org.gradle.unsafe.isolated-projects=false\n"))
+    assertFalse(build("9.7.1", unsafeOn, user = "org.gradle.isolated-projects=false\n"))
+    assertFalse("the user's properties win per name", build("9.5.1", unsafeOn, user = "org.gradle.unsafe.isolated-projects=false\n"))
+    assertFalse(build("9.9.3", "org.gradle.caching=true\n"))
+    // Not measured: a wrapper HotSwan cannot read is taken to be a current Gradle.
+    assertTrue(build(null, newOn))
+  }
+
   @Test fun `the run turns isolation off for itself and tells HotSwan when the build is isolated`() {
     val args = GradleDiscovery.gradleArgs(File("i.gradle"), File("o.json"), isolatedProjects = true)
     assertTrue(args.contains("-Dorg.gradle.unsafe.isolated-projects=false"))

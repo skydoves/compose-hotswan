@@ -102,12 +102,14 @@ intellijPlatform {
       <li><b>New:</b> <code>compiledUntilEdited = true</code> runs your code compiled until you edit it, so a
       <code>Canvas</code> or <code>drawWithCache</code> block keeps its frame rate. <code>iosEnabled = false</code>
       builds the iOS targets without HotSwan. The CLI takes <code>--gradle-arg</code>.</li>
-      <li><b>Fixed build failures:</b> <code>allWarningsAsErrors</code>, <code>tailrec</code> on Kotlin 2.5, and
-      Compose Multiplatform 1.13 apps built from Xcode.</li>
+      <li><b>Fixed build failures:</b> <code>allWarningsAsErrors</code>, <code>tailrec</code> on Kotlin 2.5,
+      Compose Multiplatform 1.13 apps built from Xcode, and product flavors that start with an uppercase letter.</li>
       <li><b>Fixed wrong results:</b> a Service in its own process no longer takes hot reload away from your screen,
       an edit HotSwan cannot reach reads as not hot reloadable instead of applied, local unit tests run your code
       compiled (MockK, Robolectric), and an override in a class HotSwan does not interpret runs.</li>
-      <li><b>In the IDE:</b> a restart starts your app, not LeakCanary.</li>
+      <li><b>In the IDE:</b> a restart starts your app, not LeakCanary. A Build variant from flavors a convention
+      plugin declares is used as you wrote it. When no module can carry a save, the message says what Gradle
+      reported, and a change to HotSwan's Environment Variables makes the IDE read the project again.</li>
       </ul>
       <h3>2.4.2</h3>
       <p>2.4.2 fixes the build failures, launch crashes and wrong results reported on 2.4.1.</p>

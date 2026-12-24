@@ -237,11 +237,23 @@ internal object Fingerprint {
   /** Bumped when the discovery script or the cached shape changes, so an older cache is read again. */
   private const val CACHE_VERSION = "5"
 
+  /** Gradle reads every environment variable with this prefix as a project property. */
+  private const val PROJECT_PROPERTY_ENV_PREFIX = "ORG_GRADLE_PROJECT_"
+
   /**
    * @param isolated whether discovery runs as under isolated projects ([usesIsolatedProjects]). Part of the key because
    *   the user's own `gradle.properties` can switch it, and that file is outside the project.
+   * @param environment the environment the discovery run inherits. Its `ORG_GRADLE_PROJECT_<name>` variables are
+   *   Gradle properties, and a build that applies HotSwan behind one lists no module with HotSwan without it
+   *   (#107).
    */
-  fun of(root: File, model: ProjectModel?, isolated: Boolean = usesIsolatedProjects(root), gradleArgs: List<String> = emptyList()): String {
+  fun of(
+    root: File,
+    model: ProjectModel?,
+    isolated: Boolean = usesIsolatedProjects(root),
+    gradleArgs: List<String> = emptyList(),
+    environment: Map<String, String> = emptyMap(),
+  ): String {
     val files = buildList {
       listOf("settings.gradle.kts", "settings.gradle", "gradle.properties", "build.gradle.kts", "build.gradle")
         .forEach { add(File(root, it)) }
@@ -267,6 +279,10 @@ internal object Fingerprint {
     // The user's Gradle arguments can change which modules apply HotSwan (#98).
     gradleArgs.forEach {
       digest.update(it.toByteArray())
+      digest.update(byteArrayOf(0))
+    }
+    environment.filterKeys { it.startsWith(PROJECT_PROPERTY_ENV_PREFIX) }.toSortedMap().forEach { (name, value) ->
+      digest.update("$name=$value".toByteArray())
       digest.update(byteArrayOf(0))
     }
     for (f in files.distinctBy { it.path }.sortedBy { it.path }) {
@@ -314,15 +330,33 @@ internal object IosEntry {
 internal const val DISCOVERY_ISOLATED_PROPERTY: String = "hotswan.cli.isolatedProjects"
 
 /**
- * Whether the build at [root] turns on Gradle isolated projects: `org.gradle.unsafe.isolated-projects` in the
- * user's `gradle.properties` (which wins, as in Gradle) or the project's.
+ * Whether the build at [root] turns on Gradle isolated projects, read as Gradle reads it (measured on 9.5.1 to 9.9.3,
+ * #107): `org.gradle.unsafe.isolated-projects`, and from Gradle 9.7 `org.gradle.isolated-projects` as
+ * well, which 9.6.1 and older ignore. Each name is taken from the user's `gradle.properties` before the project's, and
+ * `false` under either name turns isolation off.
  */
 internal fun usesIsolatedProjects(
   root: File,
   userHome: File = File(System.getenv("GRADLE_USER_HOME") ?: (System.getProperty("user.home") + "/.gradle")),
 ): Boolean {
-  fun read(dir: File): String? = File(dir, "gradle.properties").takeIf { it.isFile }?.let { file ->
-    java.util.Properties().apply { file.inputStream().use { load(it) } }.getProperty("org.gradle.unsafe.isolated-projects")
+  fun read(dir: File, name: String): String? = File(dir, "gradle.properties").takeIf { it.isFile }?.let { file ->
+    java.util.Properties().apply { file.inputStream().use { load(it) } }.getProperty(name)
   }
-  return (read(userHome) ?: read(root))?.trim().equals("true", ignoreCase = true)
+  val names = listOf("org.gradle.unsafe.isolated-projects") +
+    if (gradleReadsIsolatedProjectsName(root)) listOf("org.gradle.isolated-projects") else emptyList()
+  val values = names.mapNotNull { name -> (read(userHome, name) ?: read(root, name))?.trim() }
+  return values.isNotEmpty() && values.all { it.equals("true", ignoreCase = true) }
+}
+
+/**
+ * Whether the wrapper's Gradle reads `org.gradle.isolated-projects`: 9.7 and later. A wrapper whose version cannot be
+ * read is taken to be a current one.
+ */
+internal fun gradleReadsIsolatedProjectsName(root: File): Boolean {
+  val wrapper = File(root, "gradle/wrapper/gradle-wrapper.properties").takeIf { it.isFile } ?: return true
+  val url = runCatching {
+    java.util.Properties().apply { wrapper.inputStream().use { load(it) } }.getProperty("distributionUrl")
+  }.getOrNull() ?: return true
+  val (major, minor) = Regex("""gradle-(\d+)\.(\d+)""").find(url.substringAfterLast('/'))?.destructured ?: return true
+  return major.toInt() > 9 || (major.toInt() == 9 && minor.toInt() >= 7)
 }

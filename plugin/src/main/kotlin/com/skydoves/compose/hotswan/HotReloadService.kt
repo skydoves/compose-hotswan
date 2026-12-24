@@ -180,29 +180,31 @@ class HotReloadService(private val project: Project) {
     // app-module aggregation are Android concepts that would point at a module without that task.
     val plan = planReloadTargets(liveSelectedSerials(settings))
     val desktopOnly = plan.includeDesktop && !plan.includeAndroid
-    val modules = when {
-      explicit.isNotEmpty() && !desktopOnly -> setOf(explicit)
+    val route = when {
+      explicit.isNotEmpty() && !desktopOnly -> ChangedFilesRoute(setOf(explicit))
       // Neither Android nor a Desktop-only reload: nothing reads these modules, so nothing may ask Gradle for them.
-      !plan.includeAndroid && !desktopOnly -> emptySet()
+      !plan.includeAndroid && !desktopOnly -> ChangedFilesRoute(emptySet())
       else -> routeChangedFiles(changedFiles, preferOwningModule = desktopOnly, log)
     }
+    val modules = route.modules
     // The Desktop leg always resolves the changed file's own `jvm()` module. With Android and Desktop both
     // selected, `modules` above is the Android app module (`:app:androidApp`), which has no
     // `hotswanReloadJvmMain` task.
     val desktopModules = if (!plan.includeDesktop) {
       emptySet()
     } else {
-      routeChangedFiles(changedFiles, preferOwningModule = true, log)
+      routeChangedFiles(changedFiles, preferOwningModule = true, log).modules
     }
     // Same for the iOS leg: `hotswanReloadIosSimulatorArm64` lives on the changed file's own KMP module (the
     // one declaring `iosSimulatorArm64()`, e.g. `:shared`), not on the Android app module.
     val iosModules = if (!plan.includeIos) {
       emptySet()
     } else {
-      routeChangedFiles(changedFiles, preferOwningModule = true, log)
+      routeChangedFiles(changedFiles, preferOwningModule = true, log).modules
     }
     if (modules.isEmpty() && desktopModules.isEmpty() && iosModules.isEmpty()) {
-      return Result(false, null, noReloadModuleMessage(desktopOnly))
+      // When the routing asked Gradle, what it said is which reason this is (#107).
+      return Result(false, null, noReloadModuleMessage(desktopOnly, route.noAndroidModuleReason()))
     }
     lastRefusedEdits = null
     val result = run(modules, desktopModules, iosModules, changedFiles, log)
@@ -1341,7 +1343,7 @@ class HotReloadService(private val project: Project) {
       // only.
       if (exit != 0) HotSwanPluginLog.gradleFailure(buildGradleFailureLogRecord(tasks, exit, output))
       // iOS-aware failure reason, through the pure [resolveReloadFailureReason] so this call site is tested.
-      val why = if (exit != 0) resolveReloadFailureReason(output, exit, basePath, iosInvolved) else ""
+      val why = if (exit != 0) resolveReloadFailureReason(output, exit, basePath, iosInvolved, settings.buildVariant) else ""
       // An incompatible class change (an instrumented class's superclass or interfaces changed, so an
       // in-process swap would corrupt the vtable or field layout) latches `RESTART_REQUIRED` and needs a
       // real process restart. Checked before the outcome parse so a restart is never reported as a reload.
@@ -2086,14 +2088,18 @@ class HotReloadService(private val project: Project) {
    * changes (it would hand Gradle a library's own `hotReload<Variant>`, which an Android KMP library does not have).
    * Gradle is asked at most once per build-file state, on this reload thread, never on the EDT.
    */
-  private fun routeChangedFiles(changedFiles: List<String>, preferOwningModule: Boolean, log: (String) -> Unit): Set<String> {
+  private fun routeChangedFiles(changedFiles: List<String>, preferOwningModule: Boolean, log: (String) -> Unit): ChangedFilesRoute {
     val scanned = changedFiles.associateWith { hotReloadModuleGradlePathForFile(it, preferOwningModule) }
-    val baseDir = project.basePath?.let { File(it).absoluteFile } ?: return scanned.values.filterNotNull().toSet()
+    val settled = ChangedFilesRoute(scanned.values.filterNotNull().toSet())
+    val baseDir = project.basePath?.let { File(it).absoluteFile } ?: return settled
     if (!scanRouteNeedsGradle(scanned.values, preferOwningModule) { appModuleGradlePath(baseDir, modulePaths(baseDir)) }) {
-      return scanned.values.filterNotNull().toSet()
+      return settled
     }
-    val discovered = discoveredModules(baseDir, log) ?: return scanned.values.filterNotNull().toSet()
-    return scanned.mapNotNull { (file, path) -> GradleDiscovery.route(discovered, file, preferOwningModule) ?: path }.toSet()
+    val discovered = discoveredModules(baseDir, log) ?: return ChangedFilesRoute(settled.modules, gradleUnanswered = true)
+    return ChangedFilesRoute(
+      scanned.mapNotNull { (file, path) -> GradleDiscovery.route(discovered, file, preferOwningModule) ?: path }.toSet(),
+      gradle = discovered,
+    )
   }
 
   /** Gradle's description of the build and the build-file state it was read in, or `null` before the first read. */
@@ -2106,8 +2112,8 @@ class HotReloadService(private val project: Project) {
    * [filePath]'s module for a manual reload, with Gradle asked where the build scripts do not say: the action's own
    * scan runs on the EDT and cannot ([routeChangedFiles]). Call from a background thread.
    */
-  internal fun routeFileForManualReload(filePath: String, preferOwningModule: Boolean, log: (String) -> Unit): String? =
-    routeChangedFiles(listOf(filePath), preferOwningModule, log).firstOrNull()
+  internal fun routeFileForManualReload(filePath: String, preferOwningModule: Boolean, log: (String) -> Unit): ChangedFilesRoute =
+    routeChangedFiles(listOf(filePath), preferOwningModule, log)
 
   /**
    * The Android module for a manual reload of [filePath] when the build-script scan settles it, or `null` when the
@@ -2127,15 +2133,17 @@ class HotReloadService(private val project: Project) {
 
   /**
    * The build's modules as Gradle reports them ([GradleDiscovery]), read once per build-file state, or `null` when the
-   * read failed (logged, and not retried until a build file changes). Holds the build permit and is cancelled like a
-   * reload: it is a Gradle build like any other.
+   * read failed (logged, and not retried until a build file or HotSwan's Environment Variables change). Holds the build
+   * permit and is cancelled like a reload: it is a Gradle build like any other.
    */
   private fun discoveredModules(baseDir: File, log: (String) -> Unit): List<DiscoveredModule>? {
     val isolated = GradleDiscovery.usesIsolatedProjects(baseDir)
+    // The Gradle runs HotSwan starts read these, and one can decide which modules apply HotSwan (#107).
+    val environment = HotSwanSettings.getInstance(project).getCustomEnvMap()
     discovery?.let { (fingerprint, modules) ->
-      if (fingerprint == GradleDiscovery.fingerprint(baseDir, modules, isolated)) return modules
+      if (fingerprint == GradleDiscovery.fingerprint(baseDir, modules, isolated, environment)) return modules
     }
-    val stateBefore = GradleDiscovery.fingerprint(baseDir, discovery?.second.orEmpty(), isolated)
+    val stateBefore = GradleDiscovery.fingerprint(baseDir, discovery?.second.orEmpty(), isolated, environment)
     if (discoveryFailedAt == stateBefore) return null
     val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
     val gradlew = File(baseDir, if (isWindows) "gradlew.bat" else "gradlew").takeIf { it.isFile } ?: run {
@@ -2160,7 +2168,7 @@ class HotReloadService(private val project: Project) {
           .directory(baseDir)
           .redirectOutput(ProcessBuilder.Redirect.to(output))
           .redirectErrorStream(true)
-        HotSwanSettings.getInstance(project).getCustomEnvMap().forEach { (k, v) -> pb.environment()[k] = v }
+        environment.forEach { (k, v) -> pb.environment()[k] = v }
         val process = startGradleBuild(pb, HotSwanSettings.getInstance(project).gradleToolingApi, log)
         child = process
         registerGradleProcess(process, sessionOwned = ReloadJobOfThread.onReloadThread())
@@ -2178,13 +2186,13 @@ class HotReloadService(private val project: Project) {
       }
       if (!out.isFile) {
         val tail = runCatching { output.readLines().takeLast(6).joinToString("\n  ") }.getOrDefault("")
-        log("Reading the Gradle project failed (`./gradlew help` must succeed here); not asked again until a build file changes:\n  $tail")
+        log("Reading the Gradle project failed (`./gradlew help` must succeed here); not asked again until a build file or HotSwan's Environment Variables change:\n  $tail")
         discoveryFailedAt = stateBefore
         return null
       }
       val modules = GradleDiscovery.parse(out.readText())
       // A build file edited while `help` ran may not be in this answer: keep it for this save, read again on the next.
-      val fingerprint = if (GradleDiscovery.newestInput(baseDir, modules) >= startedAt) "" else GradleDiscovery.fingerprint(baseDir, modules, isolated)
+      val fingerprint = if (GradleDiscovery.newestInput(baseDir, modules) >= startedAt) "" else GradleDiscovery.fingerprint(baseDir, modules, isolated, environment)
       discovery = fingerprint to modules
       discoveryFailedAt = null
       return modules
@@ -3699,7 +3707,7 @@ internal const val LITERAL_PATCH_FRAME_TYPE: Byte = 0x0F
  * Every extractor is single-shot, so under `--continue` the other failing task paths are appended
  * ([otherFailedLegsNoteOrEmpty]), followed by the JDK, Kotlin/Native cache and compile-error remedies.
  */
-internal fun resolveGradleFailureReason(output: String, exit: Int, basePath: String? = null): String {
+internal fun resolveGradleFailureReason(output: String, exit: Int, basePath: String? = null, buildVariant: String = ""): String {
   // `wrong-app` and `version-mismatch` are self-describing: which app answered, or the two versions and
   // the remedy, are the whole message.
   val base = Regex("hotReload: (failed to talk[^\\n]*|server replied [^\\n]*|wrong-app — [^\\n]*|version-mismatch: [^\\n]*)")
@@ -3713,33 +3721,54 @@ internal fun resolveGradleFailureReason(output: String, exit: Int, basePath: Str
   // `file:line:col unresolved reference: …` into the reason MCP, the HTTP bridge and ReloadOutcome read,
   // and is `""` unless the output carries an `e:` diagnostic.
   return base + otherFailedLegsNoteOrEmpty(output, base) +
-    missingReloadTaskRemedyOrEmpty(output) { basePath?.let { hotSwanModuleGradlePathsIn(File(it).absoluteFile) }.orEmpty() } +
+    missingReloadTaskRemedyOrEmpty(output, buildVariant) { basePath?.let { hotSwanModuleGradlePathsIn(File(it).absoluteFile) }.orEmpty() } +
     jdkMismatchRemedyOrEmpty(output) + nativeIncrementalCacheRemedyOrEmpty(output) +
     kotlinCompileErrorNoteOrEmpty(output, basePath)
 }
 
 /**
- * Names the setting that chooses the Android reload module when Gradle says the chosen module has no `hotReload…` task
- * at all (#69: `:core_test`, a helper app module without HotSwan). With Gradle's "not found" alone, the
- * reporter tried "App Module Path", which does not choose it. [hotSwanModules] (the modules whose build scripts apply
- * HotSwan, [hotSwanModuleGradlePathsIn]) is asked only on that failure.
+ * Names the setting to change when Gradle says the chosen module has no such `hotReload…` task.
  *
- * Not for a module that has HotSwan, where only the variant is missing (a renamed flavor, a Build Variant setting that
- * names none): Gradle lists its other reload tasks ("Some candidates are: 'hotReload…'"), or its build script applies
- * HotSwan. `""` for every other failure.
+ * Without a [buildVariant] setting, that is the setting that chooses the Android reload module (#69:
+ * `:core_test`, a helper app module without HotSwan; with Gradle's "not found" alone, the reporter tried "App Module
+ * Path", which does not choose it). [hotSwanModules] (the modules whose build scripts apply HotSwan,
+ * [hotSwanModuleGradlePathsIn]) is asked only on that failure. Not for a module that has HotSwan, where only the variant
+ * is missing (a renamed flavor): Gradle lists its other reload tasks ("Some candidates are: 'hotReload…'"), or its build
+ * script applies HotSwan.
+ *
+ * With a [buildVariant] setting, the task's variant is that setting's, and a name the build script does not show goes to
+ * Gradle as written ([resolveExplicitVariant], #106). Gradle lists candidates only for a name close to one,
+ * so the setting is named whenever the module may have HotSwan, and the module path as well only when its build script
+ * does not show HotSwan. `""` for every other failure.
  */
-internal fun missingReloadTaskRemedyOrEmpty(output: String, hotSwanModules: () -> List<String>): String {
+internal fun missingReloadTaskRemedyOrEmpty(output: String, buildVariant: String = "", hotSwanModules: () -> List<String>): String {
+  val variant = buildVariant.trim()
   val missing = Regex("""[Tt]ask '(hotReload[A-Za-z0-9]*)' not found in project '(:[^']*)'\.( Some candidates are: [^\n]*)?""")
     .findAll(output)
-    .firstOrNull { it.groupValues[3].isEmpty() || !it.groupValues[3].contains("'hotReload") }
+    .firstOrNull { variant.isNotEmpty() || !it.groupValues[3].contains("'hotReload") }
     ?: return ""
-  val (task, module) = missing.destructured
+  val (task, module, candidates) = missing.destructured
+  val setVariant = "set Settings → Tools → Compose HotSwan → 'Build variant' to the variant you run, as Android " +
+    "Studio's Build Variants window names it, or clear it to detect the variant."
+  if (variant.isNotEmpty() && candidates.contains("'hotReload")) {
+    return "\n\n[HotSwan] The 'Build variant' setting (`$variant`) names none of `$module`'s variants: $setVariant"
+  }
   val applying = hotSwanModules()
-  if (module in applying) return ""
+  if (module in applying) {
+    if (variant.isEmpty()) return ""
+    return "\n\n[HotSwan] `$module` has no `$task` task, and its build script applies HotSwan, so the 'Build variant' " +
+      "setting (`$variant`) names none of its variants: $setVariant"
+  }
   val example = if (applying.isEmpty()) {
     "for example `:app`"
   } else {
     "HotSwan is applied in the build script of ${applying.take(3).joinToString(", ") { "`$it`" }}"
+  }
+  if (variant.isNotEmpty()) {
+    return "\n\n[HotSwan] `$module` has no `$task` task. If `$module` applies HotSwan, the 'Build variant' setting " +
+      "(`$variant`) names none of its variants: $setVariant If it does not, set 'Gradle module path' to the " +
+      "application module that applies `com.github.skydoves.compose.hotswan.compiler`" +
+      (if (applying.isEmpty()) "." else " ($example).")
   }
   return "\n\n[HotSwan] `$module` has no `$task` task. Android reloads run on the application module that applies " +
     "`com.github.skydoves.compose.hotswan.compiler`: set Settings → Tools → Compose HotSwan → 'Gradle module path' " +
@@ -3755,7 +3784,8 @@ internal fun missingReloadTaskRemedyOrEmpty(output: String, hotSwanModules: () -
  *
  * [basePath] goes to both branches: the iOS resolver falls through to [resolveGradleFailureReason] for
  * failures without a `hotswan-ios:` line (e.g. a shared-module compile error), which needs it for the
- * project-relative `file:line:col` in [kotlinCompileErrorNoteOrEmpty].
+ * project-relative `file:line:col` in [kotlinCompileErrorNoteOrEmpty]. So does [buildVariant], the 'Build variant'
+ * setting the Android task was named from ([missingReloadTaskRemedyOrEmpty]).
  *
  * A session refusal from Gradle plugin 2.0.0 to 2.2.0 is replaced by its remedy
  * ([rewriteLegacyGradleRefusal]) here, so every surface that reads the reason gets the remedy.
@@ -3765,11 +3795,12 @@ internal fun resolveReloadFailureReason(
   exit: Int,
   basePath: String? = null,
   iosInvolved: Boolean = false,
+  buildVariant: String = "",
 ): String = rewriteLegacyGradleRefusal(
   if (iosInvolved) {
-    resolveIosGradleFailureReason(output, exit, basePath)
+    resolveIosGradleFailureReason(output, exit, basePath, buildVariant)
   } else {
-    resolveGradleFailureReason(output, exit, basePath)
+    resolveGradleFailureReason(output, exit, basePath, buildVariant)
   },
 )
 
@@ -3871,7 +3902,7 @@ private val JDK_FAILURE_SIGNATURES: List<String> = listOf(
  * Without a `hotswan-ios:` failure line it falls through to the generic resolver. Causes of failing non-iOS
  * tasks are appended ([nonIosFailureCausesOrEmpty]), and [basePath] keeps compile errors project-relative.
  */
-internal fun resolveIosGradleFailureReason(output: String, exit: Int, basePath: String? = null): String {
+internal fun resolveIosGradleFailureReason(output: String, exit: Int, basePath: String? = null, buildVariant: String = ""): String {
   val hasServerMessage = Regex("hotReload: (failed to talk|server replied )").containsMatchIn(output)
   val iosLine = if (hasServerMessage) {
     null
@@ -3894,7 +3925,7 @@ internal fun resolveIosGradleFailureReason(output: String, exit: Int, basePath: 
       // remedy is not appended: a JDK launch failure produces no task output, so no `hotswan-ios:` line
       // can exist.
       nativeIncrementalCacheRemedyOrEmpty(output) + kotlinCompileErrorNoteOrEmpty(output, basePath)
-  } ?: resolveGradleFailureReason(output, exit, basePath)
+  } ?: resolveGradleFailureReason(output, exit, basePath, buildVariant)
 }
 
 /**
@@ -6352,12 +6383,15 @@ internal const val DISCOVERY_TIMEOUT_MIN: Long = 10L
 
 /**
  * Why no module can carry a reload of the changed files. The module-path setting routes the Android leg only, so a
- * Desktop-only reload, which ignores it, is not told to set it.
+ * Desktop-only reload, which ignores it, is not told to set it. [gradleReason] is what Gradle's own description of the
+ * build says ([GradleDiscovery.noAndroidRouteReason]), and replaces the generic remedy when there is one.
  */
-internal fun noReloadModuleMessage(desktopOnly: Boolean): String = if (desktopOnly) {
+internal fun noReloadModuleMessage(desktopOnly: Boolean, gradleReason: String? = null): String = if (desktopOnly) {
   "no module with HotSwan contains the changed file(s): the Desktop reload runs on the module that declares `jvm()` " +
     "and holds the file, and neither its build script nor Gradle shows HotSwan applied there. Apply the " +
     "`com.github.skydoves.compose.hotswan.compiler` plugin to that module."
+} else if (gradleReason != null) {
+  "no hot-reload-enabled Gradle module for the changed file(s). $gradleReason"
 } else {
   "no hot-reload-enabled Gradle module for the changed file(s) — apply the " +
     "`com.github.skydoves.compose.hotswan.compiler` plugin (1-line apply on the " +
@@ -8096,16 +8130,15 @@ internal sealed interface HotReloadTaskSuffix {
  * variant compilations `<flavor><BuildType>`, so with flavors `dev` and `prod` only `hotReloadDevDebug` and
  * `hotReloadProdDebug` exist. In order:
  *
- *  1. A non-blank `Settings → buildVariant` is resolved against the real variant set by
- *     [resolveExplicitVariant] (`dev` becomes `DevDebug`); it is used verbatim only when the build script
- *     is blank.
+ *  1. A non-blank `Settings → buildVariant` is completed against the variants the build script shows by
+ *     [resolveExplicitVariant] (`dev` becomes `DevDebug`); a name the script does not show is used verbatim.
  *  2. AGP-KMP library: `hotReloadMain` (an explicit value other than `main` is used verbatim).
  *  3. No product flavors: `hotReload<BuildType>`.
  *  4. Flavors: the `isDefault = true` flavor, or the only one; otherwise [HotReloadTaskSuffix.Ambiguous]
  *     with an actionable message, never an ambiguous Gradle invocation.
  *
- * Only one `productFlavors { }` dimension is scanned; multi-dimension matrices rely on the explicit
- * setting.
+ * Only one `productFlavors { }` dimension is scanned, and flavors a convention plugin declares are not seen at all;
+ * both rely on the explicit setting, which is why a name the scan cannot resolve is not refused.
  *
  * @param buildScriptText the module's build script (empty if unreadable, treated as no flavors).
  * @param isAgpKmpLibrary result of [scriptIsAgpKmpLibrary].
@@ -8123,7 +8156,7 @@ internal fun resolveHotReloadTaskSuffix(
   val explicit = explicitVariant.trim()
   val flavors = parseProductFlavors(buildScriptText)
 
-  // 1. Explicit override, resolved against the module's real variant set rather than used verbatim
+  // 1. Explicit override, completed against the variants the build script shows where it names part of one
   //    (see [resolveExplicitVariant]).
   if (explicit.isNotEmpty()) {
     // AGP-KMP library: the only variant is `Main` (build types collapse).
@@ -8342,8 +8375,11 @@ internal fun enumerateVariants(
  *     hot reload is a debug workflow.
  *  4. A bare build type on a flavored module (`debug`): `<defaultOrSoleFlavor><BuildType>`, ambiguous
  *     when two or more flavors exist and none is `isDefault`.
- *  5. Otherwise [HotReloadTaskSuffix.Ambiguous] naming the real candidates and the Settings path, never an
- *     invalid Gradle invocation.
+ *  5. Otherwise the name as written. [variants] holds only what the build script shows: flavors a convention
+ *     plugin declares, and the combinations of more than one dimension, are not in it, so a name missing from it
+ *     can still be a real variant (#106). Gradle is the one that knows; if the task does not exist, the
+ *     failure names this setting ([missingReloadTaskRemedyOrEmpty]), after Gradle's nearest reload tasks when the
+ *     name is close to one.
  */
 internal fun resolveExplicitVariant(
   explicit: String,
@@ -8395,8 +8431,8 @@ internal fun resolveExplicitVariant(
     }
   }
 
-  // 5. Unresolvable: an actionable error naming the real candidates and the Settings path.
-  return ambiguous()
+  // 5. Not something the build script shows: the user's full variant name, for Gradle to judge.
+  return HotReloadTaskSuffix.Resolved(explicit.replaceFirstChar { it.uppercase() })
 }
 
 /**

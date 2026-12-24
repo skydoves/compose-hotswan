@@ -84,6 +84,52 @@ class MissingReloadTaskRemedyTest {
     assertTrue(why, why.contains("for example `:app`"))
   }
 
+  /**
+   * Issue #106: a Build variant the build script does not show goes to Gradle as written. Gradle lists candidates
+   * only for a name close to one (measured on 9.9.1: `hotReloadDebg` lists `hotReloadDebug`, `hotReloadQaStaging`
+   * lists nothing), so the failure must name the setting the task came from.
+   */
+  @Test fun `a Build variant naming no variant names that setting`() {
+    reporterProject()
+    val far = failure("Cannot locate tasks that match ':app:hotReloadQaStaging' as task 'hotReloadQaStaging' not found in project ':app'.")
+    val why = resolveReloadFailureReason(far, 1, tmp.root.path, buildVariant = "qaStaging")
+    assertTrue(why, why.contains("'Build variant' setting (`qaStaging`) names none of its variants"))
+    assertFalse("the module applies HotSwan in its build script: $why", why.contains("'Gradle module path'"))
+    assertTrue(resolveReloadFailureReason(far, 1, tmp.root.path, iosInvolved = true, buildVariant = "qaStaging").contains("'Build variant'"))
+
+    val near = failure(
+      "Cannot locate tasks that match ':app:hotReloadDevDebg' as task 'hotReloadDevDebg' not found in project ':app'. Some candidates are: 'hotReloadDevDebug'.",
+    )
+    val nearWhy = resolveReloadFailureReason(near, 1, tmp.root.path, buildVariant = "devDebg")
+    assertTrue("Gradle's candidates are kept: $nearWhy", nearWhy.contains("'hotReloadDevDebug'"))
+    assertTrue(nearWhy, nearWhy.contains("'Build variant' setting (`devDebg`) names none of `:app`'s variants"))
+  }
+
+  @Test fun `a Build variant on a module whose script does not show HotSwan names both settings, the variant first`() {
+    // The #106 reporter's app: HotSwan through a convention plugin the build script names by alias only.
+    write("settings.gradle.kts", "include(\":app\")")
+    write("app/build.gradle.kts", "plugins {\n  alias(libs.plugins.myorg.android.application.compose)\n}")
+    val output = failure(
+      "Cannot locate tasks that match ':app:hotReloadBrandUsGoogleProdDebug' as task 'hotReloadBrandUsGoogleProdDebug' not found in project ':app'.",
+    )
+    val why = resolveReloadFailureReason(output, 1, tmp.root.path, buildVariant = "BrandUsGoogleProdDebug")
+    val variant = why.indexOf("'Build variant' setting (`BrandUsGoogleProdDebug`)")
+    val module = why.indexOf("'Gradle module path'")
+    assertTrue(why, variant >= 0 && module > variant)
+    assertFalse("no example that is the module itself: $why", why.contains("for example `:app`"))
+  }
+
+  @Test fun `the reload passes its Build variant setting to the failure reason`() {
+    var dir: File? = File(System.getProperty("user.dir")).absoluteFile
+    var source: File? = null
+    while (dir != null && source == null) {
+      source = File(dir, "plugin/src/main/kotlin/com/skydoves/compose/hotswan/HotReloadService.kt").takeIf { it.isFile }
+      dir = dir.parentFile
+    }
+    val text = requireNotNull(source).readText()
+    assertTrue(text.contains("resolveReloadFailureReason(output, exit, basePath, iosInvolved, settings.buildVariant)"))
+  }
+
   @Test fun `failures that are not a missing reload task get no module remedy`() {
     reporterProject()
     val others = listOf(

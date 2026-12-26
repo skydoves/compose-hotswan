@@ -69,6 +69,18 @@ internal class ScreenCheck(
     if (problems.isNotEmpty()) put("problems", JsonArray(problems.map { JsonPrimitive(it) }))
   }
 
+  companion object {
+    /**
+     * The `screen` of a reload that landed without a comparison. `changed` stays null, as for a check that had no
+     * pair to compare, so a reader that keys on `changed: true` never takes a skipped check for a passed one.
+     */
+    fun notCheckedJson(reason: String): JsonObject = buildJsonObject {
+      put("compared", false)
+      put("changed", JsonNull)
+      put("notChecked", reason)
+    }
+  }
+
   fun humanLines(out: Out): List<String> = buildList {
     val d = diff
     val pieces = ArrayList<String>()

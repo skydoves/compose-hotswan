@@ -50,6 +50,20 @@ internal object Simctl {
     }
   }.getOrDefault(emptyList())
 
+  /**
+   * The simulator to act on: [given], else the only booted one. None booted is "not ready" and several is a usage
+   * error that lists them, the same answer for every command that takes `--udid`.
+   */
+  fun pickUdid(given: String?, booted: () -> List<Simulator> = ::bootedSimulators): String {
+    given?.let { return it }
+    val sims = booted()
+    return sims.singleOrNull()?.udid ?: throw CliFailure(
+      if (sims.isEmpty()) ExitCode.NOT_READY else ExitCode.USAGE,
+      if (sims.isEmpty()) "No iOS simulator is booted." else "Several simulators are booted: ${sims.joinToString { "${it.name} ${it.udid}" }}.",
+      if (sims.isEmpty()) "Boot one (Xcode, or `xcrun simctl boot <UDID>`) and launch your app." else "Pick one with --udid <UDID>.",
+    )
+  }
+
   fun screenshot(udid: String, file: File): ProcResult {
     file.parentFile?.mkdirs()
     return Proc.run(listOf("xcrun", "simctl", "io", udid, "screenshot", "--type=png", file.absolutePath), 20_000)

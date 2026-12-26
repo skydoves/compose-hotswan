@@ -55,8 +55,11 @@ internal class McpCommand(
   private val stdout: PrintStream,
   /** The server's own `--project` / `--device` / `--app`, passed to every tool call. */
   private val common: List<String> = emptyList(),
-  /** The server's `--target`, passed to the tools that take one (reload, screenshot). */
-  private val target: String? = null,
+  /**
+   * The server's `--target`, `--udid`, `--bundle-id` and `--ios-entry` (option name to value), passed to the tools whose
+   * command takes them. A tool call's own value wins: its options come later on the command line.
+   */
+  private val targetOptions: Map<String, String> = emptyMap(),
 ) {
 
   private class Tool(
@@ -75,6 +78,16 @@ internal class McpCommand(
     extra()
   }
 
+  private fun opt(a: JsonObject, key: String, option: String = key): List<String> = a.string(key)?.takeIf { it.isNotBlank() }?.let { listOf("--$option", it) }.orEmpty()
+
+  private fun flag(a: JsonObject, key: String, option: String = key): List<String> = if (a.bool(key) == true) listOf("--$option") else emptyList()
+
+  private val targetProp = prop("string", "android, desktop or ios (default: the server's --target, else Android).") {
+    put("enum", JsonArray(listOf("android", "desktop", "ios").map(::JsonPrimitive)))
+  }
+  private val udidProp = prop("string", "The iOS simulator, when several are booted.")
+  private val shotProp = prop("boolean", "Return a screenshot once the screen settles.")
+
   private val tools: List<Tool> = listOf(
     Tool(
       "hotswan_reload",
@@ -85,11 +98,16 @@ internal class McpCommand(
         "files" to prop("array", "Only these files (paths relative to the project).") { putJsonObject("items") { put("type", "string") } },
         "verify" to prop("boolean", "Compare screenshots before and after (default true)."),
         "restart" to prop("boolean", "When the change needs a restart, rebuild, relaunch and return to the same screen (default false)."),
+        "module" to prop("string", "Reload this module (a Gradle path like :feature:home) even if nothing changed in it."),
+        "variant" to prop("string", "The build variant, remembered per module."),
+        "target" to targetProp,
+        "udid" to udidProp,
+        "bundleId" to prop("string", "The iOS app's bundle id."),
       ),
       argv = { a ->
         listOf("reload") +
           (if (a.bool("verify") == false) listOf("--no-verify") else emptyList()) +
-          (if (a.bool("restart") == true) listOf("--restart") else emptyList()) +
+          flag(a, "restart") + opt(a, "module") + opt(a, "variant") + opt(a, "target") + opt(a, "udid") + opt(a, "bundleId", "bundle-id") +
           a.strings("files").let { if (it.isEmpty()) it else listOf("--") + it }
       },
       images = { doc -> listOfNotNull(doc.path("screen", "images", "compare"), doc.path("screen", "images", "zoom")) },
@@ -100,17 +118,19 @@ internal class McpCommand(
       mapOf(
         "noBuild" to prop("boolean", "Relaunch the installed app without building."),
         "journey" to prop("string", "After launch, replay this saved journey to reach a screen."),
+        "module" to prop("string", "The app module to build (a Gradle path like :app)."),
+        "variant" to prop("string", "The build variant (default debug)."),
+        "activity" to prop("string", "Start this activity (a class name, or .Name relative to the application id) instead of the launcher one."),
       ),
       argv = { a ->
-        listOf("run") + (if (a.bool("noBuild") == true) listOf("--no-build") else emptyList()) +
-          (a.string("journey")?.let { listOf("--journey", it) } ?: emptyList())
+        listOf("run") + flag(a, "noBuild", "no-build") + opt(a, "journey") + opt(a, "module") + opt(a, "variant") + opt(a, "activity")
       },
     ),
     Tool(
       "hotswan_screenshot",
       "Capture the current screen of the running app.",
-      emptyMap(),
-      argv = { listOf("screenshot") },
+      mapOf("target" to targetProp, "udid" to udidProp),
+      argv = { a -> listOf("screenshot") + opt(a, "target") + opt(a, "udid") },
       images = { doc -> listOfNotNull(doc.str("path")) },
     ),
     Tool(
@@ -127,19 +147,22 @@ internal class McpCommand(
         "selector" to prop("string", "What to tap."),
         "index" to prop("integer", "Which match when several do (1-based)."),
         "long" to prop("boolean", "Long-press instead."),
+        "shot" to shotProp,
       ),
       required = listOf("selector"),
       argv = { a ->
         listOf("ui", if (a.bool("long") == true) "long-tap" else "tap") +
-          (a.int("index")?.let { listOf("--index", it.toString()) } ?: emptyList()) + "--" + a.string("selector").orEmpty()
+          (a.int("index")?.let { listOf("--index", it.toString()) } ?: emptyList()) + flag(a, "shot") + "--" + a.string("selector").orEmpty()
       },
+      images = SCREENSHOT,
     ),
     Tool(
       "hotswan_ui_type",
       "Type text into a text field (the only one on screen when no field is named).",
-      mapOf("text" to prop("string", "The text."), "field" to prop("string", "Selector of the field.")),
+      mapOf("text" to prop("string", "The text."), "field" to prop("string", "Selector of the field."), "shot" to shotProp),
       required = listOf("text"),
-      argv = { a -> listOf("ui", "type", "--") + listOfNotNull(a.string("field")) + a.string("text").orEmpty() },
+      argv = { a -> listOf("ui", "type") + flag(a, "shot") + "--" + listOfNotNull(a.string("field")) + a.string("text").orEmpty() },
+      images = SCREENSHOT,
     ),
     Tool(
       "hotswan_ui_scroll",
@@ -147,15 +170,18 @@ internal class McpCommand(
       mapOf(
         "direction" to prop("string", "up, down, left or right (default down).") { put("enum", JsonArray(listOf("up", "down", "left", "right").map(::JsonPrimitive))) },
         "selector" to prop("string", "The container to scroll."),
+        "shot" to shotProp,
       ),
-      argv = { a -> listOf("ui", "scroll", "--${a.string("direction") ?: "down"}", "--") + listOfNotNull(a.string("selector")) },
+      argv = { a -> listOf("ui", "scroll", "--${a.string("direction") ?: "down"}") + flag(a, "shot") + "--" + listOfNotNull(a.string("selector")) },
+      images = SCREENSHOT,
     ),
     Tool(
       "hotswan_ui_scroll_to",
       "Scroll until a node is on screen.",
-      mapOf("selector" to prop("string", "What to bring on screen."), "up" to prop("boolean", "Scroll up instead of down.")),
+      mapOf("selector" to prop("string", "What to bring on screen."), "up" to prop("boolean", "Scroll up instead of down."), "shot" to shotProp),
       required = listOf("selector"),
-      argv = { a -> listOf("ui", "scroll-to") + (if (a.bool("up") == true) listOf("--up") else emptyList()) + "--" + a.string("selector").orEmpty() },
+      argv = { a -> listOf("ui", "scroll-to") + flag(a, "up") + flag(a, "shot") + "--" + a.string("selector").orEmpty() },
+      images = SCREENSHOT,
     ),
     Tool(
       "hotswan_ui_wait",
@@ -174,9 +200,10 @@ internal class McpCommand(
     Tool(
       "hotswan_ui_press",
       "Press a key: back, home, enter, tab, menu, recents or a KEYCODE_ name.",
-      mapOf("key" to prop("string", "The key.")),
+      mapOf("key" to prop("string", "The key."), "shot" to shotProp),
       required = listOf("key"),
-      argv = { a -> listOf("ui", "press", a.string("key").orEmpty()) },
+      argv = { a -> listOf("ui", "press") + flag(a, "shot") + a.string("key").orEmpty() },
+      images = SCREENSHOT,
     ),
     Tool(
       "hotswan_journey",
@@ -197,8 +224,12 @@ internal class McpCommand(
     Tool(
       "hotswan_logs",
       "The app's HotSwan log lines and warnings, or its crash.",
-      mapOf("crash" to prop("boolean", "Only the crash buffer.")),
-      argv = { a -> listOf("logs") + (if (a.bool("crash") == true) listOf("--crash") else emptyList()) },
+      mapOf(
+        "crash" to prop("boolean", "Only the crash buffer."),
+        "since" to prop("string", "Only lines from this long ago, like 5m or 30s."),
+        "lines" to prop("integer", "At most this many lines (default 400)."),
+      ),
+      argv = { a -> listOf("logs") + flag(a, "crash") + opt(a, "since") + (a.int("lines")?.let { listOf("--lines", it.toString()) } ?: emptyList()) },
     ),
     Tool("hotswan_status", "The device, the running app and the last reload.", emptyMap(), argv = { listOf("status") }),
     Tool("hotswan_doctor", "Check everything a reload needs (Java, adb, device, plugin, app, versions), with fixes.", emptyMap(), argv = { listOf("doctor") }),
@@ -319,9 +350,7 @@ internal class McpCommand(
     val tool = tools.firstOrNull { it.name == name } ?: throw RpcError(-32602, "unknown tool: $name")
     val arguments = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
     for (r in tool.required) if (arguments[r] == null) throw RpcError(-32602, "$name needs '$r'")
-    val targeted = tool.name == "hotswan_reload" || tool.name == "hotswan_screenshot"
-    val extra = if (targeted && target != null) listOf("--target", target) else emptyList()
-    val result = InProcess(cwd, common + extra).run(tool.argv(arguments), json = tool.json)
+    val result = InProcess(cwd, baseArgs(tool.name)).run(tool.argv(arguments), json = tool.json)
     val text = if (tool.json) result.doc?.toString() ?: (result.stdout + result.stderr).trim() else (result.stdout.ifBlank { result.stderr }).trim()
     val images = result.doc?.let(tool.images).orEmpty().mapNotNull { path ->
       val f = File(path)
@@ -349,6 +378,18 @@ internal class McpCommand(
     }
   }
 
+  /** The options every call of [toolName] starts with: the server's own, and the target options its command takes. */
+  private fun baseArgs(toolName: String): List<String> {
+    val accepted = TARGET_OPTIONS[toolName].orEmpty()
+    return common + targetOptions.filterKeys { it in accepted }.flatMap { (k, v) -> listOf("--$k", v) }
+  }
+
+  /** The whole command line a call of [toolName] runs, `--json` included where the tool reads JSON. */
+  internal fun commandLine(toolName: String, arguments: JsonObject): List<String> {
+    val tool = tools.first { it.name == toolName }
+    return baseArgs(toolName) + (if (tool.json) listOf("--json") else emptyList()) + tool.argv(arguments)
+  }
+
   private fun error(id: JsonElement, code: Int, message: String): JsonObject = buildJsonObject {
     put("jsonrpc", "2.0")
     put("id", id)
@@ -369,6 +410,18 @@ internal class McpCommand(
 
     /** Images above this are left out of an answer; the text still names the file. */
     const val MAX_IMAGE_BYTES: Long = 3L * 1024 * 1024
+
+    /** The server-level target options each tool's command takes (`hotswan screenshot` has no --bundle-id). */
+    val TARGET_OPTIONS: Map<String, Set<String>> = mapOf(
+      "hotswan_reload" to setOf("target", "udid", "bundle-id", "ios-entry"),
+      "hotswan_screenshot" to setOf("target", "udid"),
+    )
+
+    /** The `--shot` a ui action returns. */
+    private val SCREENSHOT: (JsonObject) -> List<String> = { doc -> listOfNotNull(doc.str("screenshot")) }
+
+    /** The options `hotswan mcp` itself takes and hands to its tools. */
+    val SERVER_TARGET_OPTIONS: List<String> = listOf("target", "udid", "bundle-id", "ios-entry")
   }
 }
 

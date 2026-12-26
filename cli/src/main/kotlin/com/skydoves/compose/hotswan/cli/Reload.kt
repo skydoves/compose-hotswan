@@ -419,14 +419,7 @@ internal class ReloadCommand(private val s: Session) {
     }
   }
 
-  private fun iosUdid(): String {
-    val sims = Simctl.bootedSimulators()
-    return args.value("udid") ?: sims.singleOrNull()?.udid ?: throw CliFailure(
-      if (sims.isEmpty()) ExitCode.NOT_READY else ExitCode.USAGE,
-      if (sims.isEmpty()) "No iOS simulator is booted." else "Several simulators are booted: ${sims.joinToString { "${it.name} ${it.udid}" }}.",
-      if (sims.isEmpty()) "Boot one and launch your app from Xcode first." else "Pick one with --udid <UDID>.",
-    )
-  }
+  private fun iosUdid(): String = Simctl.pickUdid(args.value("udid"))
 
   private fun stored(ws: Workspace, key: String): Pair<Long?, String?> {
     val raw = ws.state(key) ?: return null to null
@@ -613,6 +606,7 @@ internal class ReloadCommand(private val s: Session) {
         verdict.outcome, verdict.message, verdict.remedy, receipt, tasks, changes, verdict.errors,
         System.currentTimeMillis() - t0, gradle, screen, log, run, Target.ANDROID, env,
         extraWarnings = listOfNotNull(processWarning, restartSkipped, screenProblem),
+        screenNotChecked = if (!verify) "--no-verify" else screenProblem,
       )
     } finally {
       pool.shutdownNow()
@@ -817,7 +811,11 @@ internal class ReloadCommand(private val s: Session) {
     val verdict = ReloadVerdict.of(receipt, gradle)
     // Modules without a desktop target hold nothing this target can reload, so they do not keep the baseline back.
     if (verdict.outcome.ok) save(ws, advance)
-    return print(verdict.outcome, verdict.message, verdict.remedy, receipt, tasks, changes, verdict.errors, System.currentTimeMillis() - t0, gradle, null, null, run, Target.DESKTOP, null)
+    return print(
+      verdict.outcome, verdict.message, verdict.remedy, receipt, tasks, changes, verdict.errors, System.currentTimeMillis() - t0, gradle,
+      null, null, run, Target.DESKTOP, null,
+      screenNotChecked = if (args.has("no-verify")) "--no-verify" else DESKTOP_NOT_CHECKED,
+    )
   }
 
   // ── iOS simulator ──────────────────────────────────────────────────────────
@@ -871,7 +869,11 @@ internal class ReloadCommand(private val s: Session) {
     val verdict = ReloadVerdict.of(receipt, gradle)
     // Modules without an iOS target hold nothing this target can reload, so they do not keep the baseline back.
     if (verdict.outcome.ok) save(ws, advance)
-    return print(verdict.outcome, verdict.message, verdict.remedy, receipt, ran, changes, verdict.errors, System.currentTimeMillis() - t0, gradle, null, null, run, Target.IOS, null)
+    return print(
+      verdict.outcome, verdict.message, verdict.remedy, receipt, ran, changes, verdict.errors, System.currentTimeMillis() - t0, gradle,
+      null, null, run, Target.IOS, null,
+      screenNotChecked = if (args.has("no-verify")) "--no-verify" else IOS_NOT_CHECKED,
+    )
   }
 
   /**
@@ -936,6 +938,7 @@ internal class ReloadCommand(private val s: Session) {
         File(run, logName),
         env,
         timeoutMs = args.durationMs("timeout") ?: (15 * 60_000L),
+        onWait = out::progress,
       ) { line ->
         if (line.startsWith("> Task ")) {
           val path = line.removePrefix("> Task ").substringBefore(' ')
@@ -982,8 +985,11 @@ internal class ReloadCommand(private val s: Session) {
     env: EnvInfo?,
     extraWarnings: List<String> = emptyList(),
     extra: JsonObject? = null,
+    /** Why the screen was not compared, said for a reload that landed: without it a skipped check read as a pass. */
+    screenNotChecked: String? = null,
   ): Int {
     val root = s.root
+    val notChecked = screenNotChecked?.takeIf { screen == null && outcome in SCREEN_CHECKED_OUTCOMES }
     val rel = { f: File -> root?.let { relativize(f.path, it) } ?: f.path }
     val legs = receipt?.legs.orEmpty()
     val stages = legs.firstOrNull()?.stages.orEmpty()
@@ -1081,6 +1087,7 @@ internal class ReloadCommand(private val s: Session) {
         )
       }
       screen?.let { put("screen", it.toJson(abs)) }
+      notChecked?.let { put("screen", ScreenCheck.notCheckedJson(it)) }
       log?.let { l ->
         if (l.crash.isNotEmpty()) put("crash", JsonArray(l.crash.take(40).map { JsonPrimitive(it) }))
         put("logcat", abs(l.file))
@@ -1125,6 +1132,8 @@ internal class ReloadCommand(private val s: Session) {
     for (e in errors.take(8)) out.line("  " + out.red(e.display(root)))
     if (errors.size > 8) out.line(out.dim("  … ${errors.size - 8} more in ${run?.let { rel(File(it, "gradle.log")) }}"))
     screen?.let { sc -> sc.humanLines(out).forEach { out.line("  $it") } }
+    // Asked for with --no-verify, or already a warning (a locked screen): only an unasked skip needs the line.
+    if (notChecked != null && target != Target.ANDROID && !args.has("no-verify")) out.line("  " + out.dim("(screen not checked: $notChecked)"))
     log?.crash?.takeIf { it.isNotEmpty() }?.let { crash ->
       out.line("  " + out.red("crash:"))
       crash.take(12).forEach { out.line("    $it") }
@@ -1136,6 +1145,14 @@ internal class ReloadCommand(private val s: Session) {
     }
     changes.note?.let { out.line(out.dim("  ($it)")) }
     return outcome.exit
+  }
+
+  companion object {
+    /** The outcomes after which the screen is compared on Android; elsewhere a skip is said, not left out. */
+    val SCREEN_CHECKED_OUTCOMES: Set<ReloadOutcome> = setOf(ReloadOutcome.APPLIED, ReloadOutcome.PARTIAL, ReloadOutcome.NOT_RENDERED)
+
+    const val DESKTOP_NOT_CHECKED: String = "the CLI does not capture a Compose Desktop window; look at the app"
+    const val IOS_NOT_CHECKED: String = "the CLI does not compare the iOS simulator's screen yet; `hotswan screenshot --target ios` shows it"
   }
 }
 

@@ -55,7 +55,7 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
         "journey" -> JourneyCommand(session).run()
         "watch" -> WatchCommand(session, stdout, stderr).run()
         "mcp" -> {
-          sub.requireKnown("mcp", setOf("target"))
+          sub.requireKnown("mcp", McpCommand.SERVER_TARGET_OPTIONS.toSet())
           val common = buildList {
             listOf("project", "device", "app").forEach { k ->
               sub.value(k)?.let {
@@ -65,7 +65,8 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
             }
             addAll(sub.gradleArgOptions())
           }
-          McpCommand(cwd, stdout, common, target = sub.value("target")).run()
+          val targetOptions = McpCommand.SERVER_TARGET_OPTIONS.mapNotNull { k -> sub.value(k)?.let { k to it } }.toMap()
+          McpCommand(cwd, stdout, common, targetOptions).run()
         }
         "version" -> VersionCommand(session).run()
         else -> throw UsageException("unknown command '$command'. Run `hotswan help`.")
@@ -221,7 +222,7 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
         |again, waiting for each step's node. `hotswan run --journey <name>` launches onto that screen.
       """.trimMargin(),
       "mcp" to """
-        |hotswan mcp [--project <dir>] [--device <serial>] [--app <id>]
+        |hotswan mcp [--project <dir>] [--device <serial>] [--app <id>] [--target ios --udid <UDID> --bundle-id <id> --ios-entry <path>]
         |
         |A Model Context Protocol server on stdio (JSON-RPC, one message per line). Tools: reload, run,
         |screenshot, ui tree/tap/type/scroll/scroll-to/wait/press, journey, logs, status, doctor. Reload and

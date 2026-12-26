@@ -25,52 +25,58 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * One Gradle build at a time per project, across every `hotswan` process. Gradle itself lets two builds run in one
+ * One build-and-apply at a time per project, across every `hotswan` process. Gradle itself lets two builds run in one
  * directory, and two reloads at once (`hotswan watch` beside an agent's reload) failed with a KSP task reading
  * outputs the other build was regenerating (`NoSuchFileException` under `build/generated/ksp`), a FAILED reload
- * that is no fault of the user's code.
+ * that is no fault of the user's code. `reload` and `run` hold it from their change scan to their screen check, so
+ * one's before and after evidence never takes in the other's push; [Gradle.run] takes it for every other build.
  *
- * The file lock covers other processes; the in-process lock lets a nested build on the same thread through (a file
+ * The file lock covers other processes; the in-process lock lets a nested hold on the same thread through (a file
  * lock taken twice by one JVM throws) and orders threads of one JVM.
  */
 internal object BuildLock {
 
   private val locks = ConcurrentHashMap<String, ReentrantLock>()
 
-  /** How often a waiting build looks again; the wait itself is bounded by the build's own timeout. */
+  /** How often a waiting build looks again; the wait itself is bounded by the caller's timeout. */
   private const val POLL_MS: Long = 200
 
-  fun <T> withLock(root: File, timeoutMs: Long, onWait: (String) -> Unit, block: () -> T): T {
+  /** Runs [block] with the lock, passing how long it waited for another holder (0 when none held it). */
+  fun <T> withLock(root: File, timeoutMs: Long, onWait: (String) -> Unit, block: (waitedMs: Long) -> T): T {
     val key = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
     val local = locks.computeIfAbsent(key) { ReentrantLock() }
+    val started = System.currentTimeMillis()
+    val queued = local.isLocked && !local.isHeldByCurrentThread
     local.lockInterruptibly()
     try {
-      if (local.holdCount > 1) return block()
+      if (local.holdCount > 1) return block(0)
       val dir = File(root, ".hotswan/cli").apply { mkdirs() }
       val owner = File(dir, "gradle.lock.owner")
-      try {
-        FileChannel.open(File(dir, "gradle.lock").toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { ch ->
-          val lock = acquire(ch, timeoutMs, owner, onWait)
-          lock.use {
-            runCatching { owner.writeText("${ProcessHandle.current().pid()}\n") }
-            try {
-              return block()
-            } finally {
-              // A waiter that reads it later must not name a process that already finished.
-              runCatching { owner.delete() }
-            }
-          }
-        }
+      val channel = try {
+        FileChannel.open(File(dir, "gradle.lock").toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
       } catch (e: IOException) {
         throw CliFailure(ExitCode.NOT_READY, "Could not lock ${dir.path} for a Gradle build: ${e.message}", "Check that the project directory is writable.")
+      }
+      channel.use { ch ->
+        val (lock, contended) = acquire(ch, started + timeoutMs, owner, onWait)
+        lock.use {
+          runCatching { owner.writeText("${ProcessHandle.current().pid()}\n") }
+          try {
+            return block(if (queued || contended) System.currentTimeMillis() - started else 0)
+          } finally {
+            // A waiter that reads it later must not name a process that already finished.
+            runCatching { owner.delete() }
+          }
+        }
       }
     } finally {
       local.unlock()
     }
   }
 
-  private fun acquire(ch: FileChannel, timeoutMs: Long, owner: File, onWait: (String) -> Unit): FileLock {
-    val deadline = System.currentTimeMillis() + timeoutMs
+  /** The file lock, and whether another holder had it first. */
+  private fun acquire(ch: FileChannel, deadline: Long, owner: File, onWait: (String) -> Unit): Pair<FileLock, Boolean> {
+    val started = System.currentTimeMillis()
     var said = false
     while (true) {
       val lock = try {
@@ -78,8 +84,10 @@ internal object BuildLock {
       } catch (e: OverlappingFileLockException) {
         // Another thread of this JVM on a path that canonicalizes differently; wait for it like for a process.
         null
+      } catch (e: IOException) {
+        throw CliFailure(ExitCode.NOT_READY, "Could not lock the project for a Gradle build: ${e.message}", "Check that the project directory is writable.")
       }
-      if (lock != null) return lock
+      if (lock != null) return lock to said
       val holder = runCatching { owner.readText().trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
       if (!said) {
         onWait("Waiting for another hotswan Gradle build in this project${holder?.let { " (pid $it)" }.orEmpty()} to finish…")
@@ -88,7 +96,7 @@ internal object BuildLock {
       if (System.currentTimeMillis() > deadline) {
         throw CliFailure(
           ExitCode.NOT_READY,
-          "Another hotswan Gradle build in this project${holder?.let { " (pid $it)" }.orEmpty()} is still running after ${formatMs(timeoutMs)}.",
+          "Another hotswan Gradle build in this project${holder?.let { " (pid $it)" }.orEmpty()} is still running after ${formatMs(System.currentTimeMillis() - started)}.",
           "Let it finish, or stop it (a `hotswan watch` or an MCP server in this project), then run this again.",
         )
       }

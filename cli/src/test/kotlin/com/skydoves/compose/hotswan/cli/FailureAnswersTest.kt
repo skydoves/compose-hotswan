@@ -243,4 +243,52 @@ class FailureAnswersTest {
     assertTrue(props("hotswan_screenshot").containsAll(setOf("target", "udid")))
     assertTrue(props("hotswan_ui_tap").contains("shot"))
   }
+
+  // ── ui wait's loop ─────────────────────────────────────────────────────────
+
+  /** [UiCommand.awaitScreen] on a clock that moves 1 s per pause, reading [reads] in turn (the last one repeats). */
+  private fun await(timeoutMs: Long, vararg reads: () -> String): Pair<Long?, CliFailure?> {
+    var now = 0L
+    var i = 0
+    var lastFailure: CliFailure? = null
+    val waited = runCatching {
+      UiCommand.awaitScreen(
+        timeoutMs = timeoutMs,
+        read = { reads[minOf(i++, reads.size - 1)]() },
+        matched = { it == "Loaded" },
+        timedOut = { ms, failure ->
+          lastFailure = failure
+          CliFailure(ExitCode.NOT_FOUND, "timed out after $ms")
+        },
+        clock = { now },
+        pause = { now += 1_000 },
+      )
+    }.getOrNull()
+    return waited to lastFailure
+  }
+
+  private val unreadable: () -> String = { throw CliFailure(ExitCode.FAILED, "Could not read the screen: connection refused") }
+
+  @Test fun `a wait that reads its node returns how long it took`() {
+    assertEquals(2_000L, await(10_000, { "Loading" }, { "Loading" }, { "Loaded" }).first)
+  }
+
+  @Test fun `a screen still unreadable at the deadline is the answer`() {
+    val (waited, failure) = await(3_000, unreadable)
+    assertEquals(null, waited)
+    assertEquals("Could not read the screen: connection refused", failure?.message)
+  }
+
+  @Test fun `a read that fails once and then succeeds is a plain timeout`() {
+    val (waited, failure) = await(3_000, unreadable, { "Loading" })
+    assertEquals(null, waited)
+    assertEquals(null, failure)
+  }
+
+  @Test fun `an unexpected error from a read is kept with the read remedy`() {
+    val (_, failure) = await(2_000, { throw IllegalStateException("socket reset") })
+    assertEquals(ExitCode.FAILED, failure?.code)
+    assertEquals("Could not read the screen: socket reset", failure?.message)
+    assertEquals(UiCommand.READ_REMEDY, failure?.remedy)
+  }
 }

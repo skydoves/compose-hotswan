@@ -82,7 +82,7 @@ internal class McpCommand(
 
   private fun flag(a: JsonObject, key: String, option: String = key): List<String> = if (a.bool(key) == true) listOf("--$option") else emptyList()
 
-  private val targetProp = prop("string", "android, desktop or ios (default: the server's --target, else Android).") {
+  private val targetProp = prop("string", "android, desktop or ios (default: the server's --target, else the one running: an Android device, a desktop app, a booted simulator).") {
     put("enum", JsonArray(listOf("android", "desktop", "ios").map(::JsonPrimitive)))
   }
   private val udidProp = prop("string", "The iOS simulator, when several are booted.")
@@ -227,7 +227,7 @@ internal class McpCommand(
       mapOf(
         "crash" to prop("boolean", "Only the crash buffer."),
         "since" to prop("string", "Only lines from this long ago, like 5m or 30s."),
-        "lines" to prop("integer", "At most this many lines (default 400)."),
+        "lines" to prop("integer", "At most this many lines (default 400); with since, every line in that window."),
       ),
       argv = { a -> listOf("logs") + flag(a, "crash") + opt(a, "since") + (a.int("lines")?.let { listOf("--lines", it.toString()) } ?: emptyList()) },
     ),

@@ -300,6 +300,21 @@ internal class ReloadCommand(private val s: Session) {
     val root = s.requireRoot()
     val ws = s.requireWorkspace()
     ws.ensure()
+    // Held from the change scan to the screen check ([BuildLock]): a reload that waited for another one scans,
+    // shoots its before-screen and reads receipts only after that one is done.
+    return BuildLock.withLock(root, timeoutMs, out::progress) { waited ->
+      lockWaitMs = waited
+      reloadLocked(root, ws)
+    }
+  }
+
+  /** `--timeout`, for the wait for another reload and this one's Gradle build together. */
+  private val timeoutMs: Long get() = args.durationMs("timeout") ?: (15 * 60_000L)
+
+  /** How long this reload waited for another hotswan build in the project; reported as `timing.lockWaitMs`. */
+  private var lockWaitMs: Long = 0
+
+  private fun reloadLocked(root: File, ws: Workspace): Int {
     val model = s.model()
     if (model.hotswanModules.isEmpty()) {
       throw CliFailure(
@@ -937,7 +952,7 @@ internal class ReloadCommand(private val s: Session) {
         gradleArgs,
         File(run, logName),
         env,
-        timeoutMs = args.durationMs("timeout") ?: (15 * 60_000L),
+        timeoutMs = (timeoutMs - lockWaitMs).coerceAtLeast(1_000),
         onWait = out::progress,
       ) { line ->
         if (line.startsWith("> Task ")) {
@@ -1033,7 +1048,7 @@ internal class ReloadCommand(private val s: Session) {
       if (message.isNotEmpty()) put("message", message)
       remedy?.let { put("remedy", it) }
       put("elapsedMs", elapsedMs)
-      put("timing", timing.toJson())
+      put("timing", if (lockWaitMs > 0) JsonObject(timing.toJson() + ("lockWaitMs" to JsonPrimitive(lockWaitMs))) else timing.toJson())
       put("tasks", JsonArray(tasks.map { JsonPrimitive(it) }))
       put("changedFiles", JsonArray(changes.files.map { JsonPrimitive(rel(it)) }))
       changes.note?.let { put("note", it) }

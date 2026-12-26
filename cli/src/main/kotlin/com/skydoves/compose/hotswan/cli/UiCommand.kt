@@ -70,7 +70,7 @@ internal class UiCommand(private val s: Session) {
 
   private fun dump(ctx: Context): UiTree {
     val shot = Capture.semantics(ctx.app.socket)
-    val tree = shot.tree ?: throw CliFailure(ExitCode.FAILED, "Could not read the screen: ${shot.error}", READ_REMEDY)
+    val tree = shot.tree ?: throw CliFailure(ExitCode.FAILED, "Could not read the screen: ${shot.error}", if (shot.outdated) OUTDATED_REMEDY else READ_REMEDY)
     if (!tree.available) {
       throw CliFailure(ExitCode.NOT_READY, "The app has no readable screen: ${tree.reason}", "Bring the app to the foreground and retry.")
     }
@@ -304,6 +304,8 @@ internal class UiCommand(private val s: Session) {
     // A named container, or every scrollable on screen best first; the next one is tried when the first did
     // not move (a horizontal pager the size of the screen holding the vertical list, for one).
     val candidates = if (rest.isNotEmpty()) listOf(scrollContainer(tree, rest, ctx.screen)) else scrollCandidates(tree, ctx.screen, vertical)
+    // "Nothing moved" (exit 6) is only an answer when every scroll was sent and the screen read back after it.
+    var unconfirmed: String? = null
     for (container in candidates) {
       val distance = args.int("distance") ?: (((if (vertical) container.height else container.width).takeIf { it > 0 } ?: 1600) * 6 / 10)
       val (dx, dy) = when (direction) {
@@ -312,13 +314,23 @@ internal class UiCommand(private val s: Session) {
         "right" -> distance to 0
         else -> 0 to distance
       }
-      val method = performScroll(ctx, container, dx, dy) ?: continue
+      val method = performScroll(ctx, container, dx, dy)
+      if (method == null) {
+        unconfirmed = "could not scroll ${UiTree.describe(container)}: the in-app scroll and the adb swipe both failed"
+        continue
+      }
       Thread.sleep(SETTLE_MS)
-      val after = runCatching { dump(ctx) }.getOrNull() ?: continue
+      val after = try {
+        dump(ctx)
+      } catch (e: CliFailure) {
+        unconfirmed = "${e.message} (after scrolling ${UiTree.describe(container)})"
+        continue
+      }
       if (motionSignature(after) != motionSignature(tree)) {
         return finishAction(ctx, true, "scroll $direction", "${distance}px in ${UiTree.describe(container)}", method, container, null, step = scrollStep(tree, container, rest, direction, distance))
       }
     }
+    unconfirmed?.let { why -> return finishAction(ctx, false, "scroll $direction", "", "semantics", null, "$why. $READ_REMEDY") }
     return finishAction(
       ctx,
       false,
@@ -442,37 +454,20 @@ internal class UiCommand(private val s: Session) {
     val selector = Selector.parse(rest.joinToString(" ").ifEmpty { throw UsageException("usage: hotswan ui wait <selector> [--gone] [--timeout 10s]") })
     val gone = args.has("gone")
     val ctx = context()
-    val started = System.currentTimeMillis()
-    val deadline = started + (args.durationMs("timeout") ?: 10_000)
-    var readFailure: CliFailure? = null
-    while (true) {
-      val tree = try {
-        dump(ctx).also { readFailure = null }
-      } catch (e: CliFailure) {
-        // One failed read is a transition (a recreate, a dialog); still failing at the deadline is the answer.
-        readFailure = e
-        null
-      } catch (e: InterruptedException) {
-        throw e
-      } catch (e: Exception) {
-        readFailure = CliFailure(ExitCode.FAILED, "Could not read the screen: ${e.message ?: e.javaClass.simpleName}", READ_REMEDY)
-        null
+    val waited = awaitScreen(
+      timeoutMs = args.durationMs("timeout") ?: 10_000,
+      read = { dump(ctx) },
+      matched = { tree -> Matcher.find(tree, selector).nodes.any { visible(it, ctx.screen) } != gone },
+      timedOut = { ms, failure -> waitTimeout(selector.toString(), gone, ms, failure) },
+    )
+    if (out.json) {
+      out.emit("ui wait", true, ExitCode.OK) {
+        put("waitedMs", waited)
       }
-      val present = tree != null && Matcher.find(tree, selector).nodes.any { visible(it, ctx.screen) }
-      if (tree != null && present != gone) {
-        val waited = System.currentTimeMillis() - started
-        if (out.json) {
-          out.emit("ui wait", true, ExitCode.OK) {
-            put("waitedMs", waited)
-          }
-        } else {
-          out.line("${out.okMark} $selector ${if (gone) "is gone" else "is on screen"} ${out.dim("(${formatMs(waited)})")}")
-        }
-        return ExitCode.OK
-      }
-      if (System.currentTimeMillis() > deadline) throw waitTimeout(selector.toString(), gone, System.currentTimeMillis() - started, readFailure)
-      Thread.sleep(POLL_MS)
+    } else {
+      out.line("${out.okMark} $selector ${if (gone) "is gone" else "is on screen"} ${out.dim("(${formatMs(waited)})")}")
     }
+    return ExitCode.OK
   }
 
   private fun press(rest: List<String>): Int {
@@ -521,6 +516,41 @@ internal class UiCommand(private val s: Session) {
     const val PAGE_LOAD_WAIT_MS: Long = 3_000
 
     const val READ_REMEDY: String = "Check that the app is still running (`hotswan status`); `hotswan logs --crash` shows a crash."
+
+    const val OUTDATED_REMEDY: String = "`hotswan run` rebuilds and relaunches it with the HotSwan this project applies."
+
+    /**
+     * `ui wait`'s loop: [read] until [matched], and at the deadline the answer from [timedOut]. A failed read is kept
+     * only until a read succeeds: one failure is a transition (a recreate, a dialog), but still failing at the deadline
+     * is the answer, not "the node never came". Returns how long it waited.
+     */
+    fun <T : Any> awaitScreen(
+      timeoutMs: Long,
+      read: () -> T,
+      matched: (T) -> Boolean,
+      timedOut: (waitedMs: Long, lastReadFailure: CliFailure?) -> CliFailure,
+      clock: () -> Long = System::currentTimeMillis,
+      pause: () -> Unit = { Thread.sleep(POLL_MS) },
+    ): Long {
+      val started = clock()
+      var readFailure: CliFailure? = null
+      while (true) {
+        val value = try {
+          read().also { readFailure = null }
+        } catch (e: CliFailure) {
+          readFailure = e
+          null
+        } catch (e: InterruptedException) {
+          throw e
+        } catch (e: Exception) {
+          readFailure = CliFailure(ExitCode.FAILED, "Could not read the screen: ${e.message ?: e.javaClass.simpleName}", READ_REMEDY)
+          null
+        }
+        if (value != null && matched(value)) return clock() - started
+        if (clock() - started > timeoutMs) throw timedOut(clock() - started, readFailure)
+        pause()
+      }
+    }
 
     /**
      * How `ui wait` ends at its deadline. A crashed or backgrounded app is not "the node never came": when the last

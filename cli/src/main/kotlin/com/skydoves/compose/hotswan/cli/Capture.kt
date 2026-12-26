@@ -21,7 +21,13 @@ import java.io.File
 internal class Shot(val image: Img?, val startedAtMs: Long, val finishedAtMs: Long, val error: String?)
 
 /** One semantics dump with its timing; [tree] is `null` when the app could not be asked. */
-internal class TreeShot(val tree: UiTree?, val finishedAtMs: Long, val error: String?)
+internal class TreeShot(
+  val tree: UiTree?,
+  val finishedAtMs: Long,
+  val error: String?,
+  /** The app's runtime cannot serve the screen at all; no retry or restart of the same build changes that. */
+  val outdated: Boolean = false,
+)
 
 internal object Capture {
 
@@ -67,6 +73,7 @@ internal object Capture {
       null,
       System.currentTimeMillis(),
       "the app's HotSwan runtime predates the semantics frame; rebuild it with a current HotSwan",
+      outdated = true,
     )
     is FrameReply.Unavailable -> TreeShot(null, System.currentTimeMillis(), reply.reason)
   }

@@ -339,6 +339,7 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
         logFile = log,
         env = gradleEnv(),
         timeoutMs = 20 * 60_000L,
+        onWait = out::progress,
       )
     } finally {
       ticker.stop()

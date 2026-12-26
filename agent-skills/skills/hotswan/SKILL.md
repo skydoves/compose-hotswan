@@ -31,6 +31,9 @@ convention plugin that checks `-Psome.flag=true`), pass it to every command with
    - `screen.changed: false`: the reload worked but the current screen did not change. Navigate to the
      screen that uses the edited code (see below) and look again with `hotswan screenshot`. It is only
      evidence when `screen.compared` is true and `screen.beforeCapturedBeforePush` is not false.
+   - `screen.notChecked`: the reload landed, but the screen was not compared (its value says why: a Compose
+     Desktop window, the iOS simulator, a locked device, or `--no-verify`). `screen.changed` is then null, not
+     evidence either way: look at the app, or take `hotswan screenshot` where it is supported.
    - `outcome: NO_CHANGES`: no file changed since the last reload. If you did edit, name the file:
      `hotswan reload path/to/File.kt`.
    - `outcome: NO_CODE_CHANGE`: the compiled code did not change (a comment edit, or the app already has

@@ -45,8 +45,7 @@ internal class ScreenshotCommand(private val s: Session) {
         Capture.android(s.requireAdb(), device.serial)
       }
       Target.IOS -> {
-        val udid = args.value("udid") ?: Simctl.bootedSimulators().singleOrNull()?.udid
-          ?: throw CliFailure(ExitCode.USAGE, "Pick a simulator with --udid (none or several are booted).")
+        val udid = Simctl.pickUdid(args.value("udid"))
         Capture.ios(udid, File(file.parentFile, ".capture-${System.nanoTime()}.png"))
       }
       Target.DESKTOP -> throw CliFailure(
@@ -108,10 +107,15 @@ internal class LogsCommand(private val s: Session) {
       emitLines(all.filter { LogCapture.pidOf(it) in pids }, pkg, pid)
       return ExitCode.OK
     }
+    // Never the whole device's log under this app's name: without a process there is nothing of its own to show, and
+    // `logcat` without `--pid` (as `--follow` would run) streams every app on the device.
+    if (pid == null) {
+      throw CliFailure(ExitCode.NOT_READY, "$pkg is not running, so it has no log to show.", "`hotswan logs --crash` shows its last crash; `hotswan run` starts it.")
+    }
     if (args.has("follow")) {
       if (s.out.json) throw UsageException("--follow streams raw logcat and cannot be combined with --json")
-      val cmd = listOf(adb.path, "-s", device.serial, "logcat", "-v", "color") + (pid?.let { listOf("--pid=$it") } ?: emptyList())
-      s.out.progress("Following $pkg${pid?.let { " (pid $it)" } ?: ""}; Ctrl-C to stop.")
+      val cmd = listOf(adb.path, "-s", device.serial, "logcat", "-v", "color", "--pid=$pid")
+      s.out.progress("Following $pkg (pid $pid); Ctrl-C to stop.")
       val p = ProcessBuilder(cmd).inheritIO().start()
       return p.waitFor()
     }
@@ -122,10 +126,6 @@ internal class LogsCommand(private val s: Session) {
       if (epoch != null) " -T ${epoch - since / 1000}.000" else " -t $lines"
     } else {
       " -t $lines"
-    }
-    // Never the whole device's log under this app's name: without a process there is nothing of its own to show.
-    if (pid == null) {
-      throw CliFailure(ExitCode.NOT_READY, "$pkg is not running, so it has no log to show.", "`hotswan logs --crash` shows its last crash; `hotswan run` starts it.")
     }
     val raw = adb.shell(device.serial, "logcat -d -v threadtime --pid=$pid$window", 20_000).text.lines()
     val filtered = if (args.has("all")) {
@@ -253,8 +253,22 @@ internal class StatusCommand(private val s: Session) {
 
 internal class RunCommand(private val s: Session) {
   fun run(): Int {
+    s.args.requireKnown("run", setOf("module", "variant", "no-build", "app", "timeout", "refresh", "journey", "activity"))
+    // As a reload ([BuildLock]): a reload beside this install would push into the app it is replacing. A
+    // `reload --restart` runs this inside its own hold.
+    return BuildLock.withLock(s.requireRoot(), timeoutMs, s.out::progress) { waited ->
+      lockWaitMs = waited
+      runLocked()
+    }
+  }
+
+  /** `--timeout`, for the wait for another hotswan build and this install together. */
+  private val timeoutMs: Long get() = s.args.durationMs("timeout") ?: (30 * 60_000L)
+
+  private var lockWaitMs: Long = 0
+
+  private fun runLocked(): Int {
     val args = s.args
-    args.requireKnown("run", setOf("module", "variant", "no-build", "app", "timeout", "refresh", "journey", "activity"))
     val out = s.out
     val root = s.requireRoot()
     val ws = s.requireWorkspace()
@@ -299,7 +313,7 @@ internal class RunCommand(private val s: Session) {
       var current = "starting Gradle"
       val ticker = Ticker(out) { "$current  ${formatMs(System.currentTimeMillis() - t)}" }
       val gradle = try {
-        Gradle.run(root, s.userGradleArgs() + installTask, File(runDir, "gradle.log"), s.gradleEnv(mapOf("ANDROID_SERIAL" to device.serial)), args.durationMs("timeout") ?: 30 * 60_000L) { line ->
+        Gradle.run(root, s.userGradleArgs() + installTask, File(runDir, "gradle.log"), s.gradleEnv(mapOf("ANDROID_SERIAL" to device.serial)), (timeoutMs - lockWaitMs).coerceAtLeast(1_000), onWait = out::progress) { line ->
           if (line.startsWith("> Task ")) current = GradleOutput.progressLabel(line.removePrefix("> Task ").substringBefore(' '))
         }
       } finally {
@@ -355,6 +369,9 @@ internal class RunCommand(private val s: Session) {
     if (givenActivity?.isEmpty() == true) ws.setConfig("activity:$pkg", null)
     val activity = givenActivity?.ifEmpty { null } ?: ws.config("activity:$pkg")
     adb.shell(device.serial, "am force-stop ${Proc.shellQuote(pkg)}")
+    // The port file outlives a force-stop. Cleared here, one found below was written by this launch, which is what
+    // [serverWaitFailure] takes it for.
+    adb.shell(device.serial, "run-as ${Proc.shellQuote(pkg)} rm -f files/hotswan_v2_port")
     // Read before launching: a crash in Application.onCreate happens while `am start -W` is still waiting.
     val launchedAt = adb.deviceEpochSeconds(device.serial)
     val component = launch(adb, device.serial, pkg, activity)
@@ -366,12 +383,14 @@ internal class RunCommand(private val s: Session) {
     val deadline = System.currentTimeMillis() + 30_000
     var app: AndroidApp? = null
     var everRan = false
+    var portSeen: Int? = null
     while (System.currentTimeMillis() < deadline) {
       val pid = adb.pid(device.serial, pkg)
       if (pid.pid != null) everRan = true
       if (pid.known && pid.pid == null && everRan) break
       val port = adb.hotswanPort(device.serial, pkg)
       if (port != null) {
+        portSeen = port
         app = s.connect(adb, device.serial, port, expected = pkg)
         if (app != null) break
       }
@@ -390,11 +409,7 @@ internal class RunCommand(private val s: Session) {
           json = buildJsonObject { put("crash", kotlinx.serialization.json.JsonArray(ours.take(40).map { JsonPrimitive(it) })) },
         )
       }
-      throw CliFailure(
-        ExitCode.NOT_READY,
-        "$pkg launched, but its HotSwan server did not answer within 30s.",
-        "Is the HotSwan Gradle plugin applied to ${module.path}, and is this a debug build? `hotswan doctor` checks the whole chain.",
-      )
+      throw serverWaitFailure(pkg, module.path, portSeen)
     }
     // A fresh build is the new baseline for this process. Without a build the relaunched process runs the
     // installed code, and the next reload derives its baseline from the install time (an unrecorded session).
@@ -464,6 +479,25 @@ internal class RunCommand(private val s: Session) {
 
   companion object {
     /**
+     * Why `hotswan run` gave up on the app's server. A port file means the runtime is in the app and started its
+     * server: blaming the plugin then sends the user after a configuration that is fine. Only without one is the
+     * plugin or the build type the question.
+     */
+    fun serverWaitFailure(pkg: String, modulePath: String, portSeen: Int?): CliFailure = if (portSeen != null) {
+      CliFailure(
+        ExitCode.NOT_READY,
+        "$pkg started HotSwan's server (device port $portSeen), but it did not answer within 30s.",
+        "The app may still be starting or its main thread is busy: `hotswan status` checks again, `hotswan logs` shows what it is doing.",
+      )
+    } else {
+      CliFailure(
+        ExitCode.NOT_READY,
+        "$pkg launched, but no HotSwan server started in it within 30s (it wrote no files/hotswan_v2_port).",
+        "Is the HotSwan Gradle plugin applied to $modulePath, and is this a debug build? `hotswan doctor` checks the whole chain.",
+      )
+    }
+
+    /**
      * Starts [activity] (`--activity`), else [pkg]'s first launcher activity ([Adb.parseLauncherActivities]): the app's
      * own even when a debug tool such as LeakCanary adds a second launcher, and a TV app's first LEANBACK_LAUNCHER one
      * when it has no LAUNCHER one ([Adb.LEANBACK_LAUNCHER]). Returns the component started.
@@ -526,7 +560,7 @@ internal class ReportCommand(private val s: Session) {
     val ws = s.requireWorkspace()
     val wanted = args.positional(0)
     val run = if (wanted != null) {
-      ws.findRun(wanted) ?: throw CliFailure(ExitCode.NOT_FOUND, "No run $wanted in ${ws.runsDir.path}.")
+      ws.findRun(wanted) ?: throw CliFailure(ExitCode.NOT_FOUND, "No run $wanted in ${ws.runsDir.path}.", "`hotswan report` without a run shows the last report.")
     } else {
       ws.listRuns().lastOrNull { File(it, "report.md").isFile }
         ?: throw CliFailure(ExitCode.NOT_FOUND, "No failed reload or build has written a report yet.", "`hotswan reload --report` writes one for any reload.")

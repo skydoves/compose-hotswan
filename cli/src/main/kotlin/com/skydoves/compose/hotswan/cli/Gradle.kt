@@ -67,6 +67,12 @@ internal object Gradle {
    */
   internal val BASE_ARGS: List<String> = listOf("--console=plain", "--no-watch-fs")
 
+  /** How long a SIGTERM-ed Gradle client gets to stop its build before it is killed. */
+  private const val CANCEL_GRACE_MS: Long = 5_000
+
+  /** How long a killed client gets to be reaped. */
+  private const val REAP_MS: Long = 2_000
+
   /**
    * Runs Gradle in [root] and streams each output line to [onLine] as it arrives, so the caller can show
    * which task is running. Output goes to [logFile] in full. Plain console, no `-q`: the `> Task` lines are
@@ -78,7 +84,38 @@ internal object Gradle {
     logFile: File?,
     env: Map<String, String?> = emptyMap(),
     timeoutMs: Long = 15 * 60_000L,
+    /** Told once when another hotswan build in this project holds [BuildLock] and this one waits for it. */
+    onWait: (String) -> Unit = {},
     onLine: (String) -> Unit = {},
+  ): GradleRun = BuildLock.withLock(root, timeoutMs, onWait) { waited ->
+    // [timeoutMs] bounds the wait and the build together, so a caller's --timeout still bounds the command.
+    runUnlocked(root, args, logFile, env, (timeoutMs - waited).coerceAtLeast(1_000), onLine)
+  }
+
+  /**
+   * Waits out a stopped Gradle client before [BuildLock] is released: the next build must not start beside one that
+   * is still building. A client that ignores the SIGTERM for [CANCEL_GRACE_MS] is killed. The IDE does the same
+   * (`releaseAfterExit`).
+   */
+  private fun awaitExit(process: Process, log: PrintWriter?) {
+    try {
+      if (process.waitFor(CANCEL_GRACE_MS, TimeUnit.MILLISECONDS)) return
+    } catch (e: InterruptedException) {
+      // Cancelled again while waiting: kill it now, and keep the interrupt for the caller.
+      Thread.currentThread().interrupt()
+    }
+    process.destroyForcibly()
+    runCatching { process.onExit().get(REAP_MS, TimeUnit.MILLISECONDS) }
+      .onFailure { if (process.isAlive) log?.println("# Gradle client ${process.pid()} still running after a kill: ${it.message}") }
+  }
+
+  private fun runUnlocked(
+    root: File,
+    args: List<String>,
+    logFile: File?,
+    env: Map<String, String?>,
+    timeoutMs: Long,
+    onLine: (String) -> Unit,
   ): GradleRun {
     val command = ProjectLocator.gradleCommand(root) + BASE_ARGS + args
     val started = System.currentTimeMillis()
@@ -131,11 +168,15 @@ internal object Gradle {
       // A cancelled MCP call: the build must stop with it, not keep pushing into the app.
       process.descendants().forEach { it.destroy() }
       process.destroy()
+      awaitExit(process, writer)
       runCatching { Runtime.getRuntime().removeShutdownHook(reaper) }
       writer?.close()
       throw e
     }
-    if (!finished) process.destroyForcibly()
+    if (!finished) {
+      process.destroyForcibly()
+      awaitExit(process, writer)
+    }
     reader.join(5_000)
     runCatching { Runtime.getRuntime().removeShutdownHook(reaper) }
     val ended = System.currentTimeMillis()

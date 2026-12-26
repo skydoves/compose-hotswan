@@ -78,7 +78,18 @@ internal object Gradle {
     logFile: File?,
     env: Map<String, String?> = emptyMap(),
     timeoutMs: Long = 15 * 60_000L,
+    /** Told once when another hotswan build in this project holds [BuildLock] and this one waits for it. */
+    onWait: (String) -> Unit = {},
     onLine: (String) -> Unit = {},
+  ): GradleRun = BuildLock.withLock(root, timeoutMs, onWait) { runUnlocked(root, args, logFile, env, timeoutMs, onLine) }
+
+  private fun runUnlocked(
+    root: File,
+    args: List<String>,
+    logFile: File?,
+    env: Map<String, String?>,
+    timeoutMs: Long,
+    onLine: (String) -> Unit,
   ): GradleRun {
     val command = ProjectLocator.gradleCommand(root) + BASE_ARGS + args
     val started = System.currentTimeMillis()

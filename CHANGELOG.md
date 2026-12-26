@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Two CLI reloads in one project no longer fail each other.** `hotswan watch` beside a manual or MCP reload ran two
+  Gradle builds in one directory, and one could fail on files the other was regenerating (a KSP task's outputs, for
+  one). Every Gradle build the CLI starts now waits for the one before it and says so.
+- **`hotswan logs --follow` no longer streams every app's log when your app is not running.** It now answers as
+  `hotswan logs` does: the app is not running, and `hotswan run` starts it.
+- **A reload on Compose Desktop or the iOS simulator says that the screen was not compared.** `--json` carries
+  `screen.notChecked` with the reason (also for `--no-verify` and a locked device), and `screen.changed` stays null,
+  so a skipped check no longer reads as a passed one.
+- **`hotswan mcp` works with several booted simulators.** The server takes `--udid`, `--bundle-id` and `--ios-entry`
+  next to `--target`, and tool calls take a simulator, a target, a module and a variant (reload), a module, variant
+  and activity (run), `since` and `lines` (logs), and `shot` (ui actions, with the image in the answer).
+- **`hotswan ui scroll` exits 6 when nothing moved**, as the help and the agent skill say (it exited 1).
+- **`hotswan ui wait` says when the screen could not be read**, for example after a crash, instead of a timeout, and
+  a timeout names `hotswan ui tree`.
+- **A `--shot` that fails says why** (`screenshotError` in `--json`) instead of leaving the screenshot out silently.
+- **`hotswan screenshot --target ios` with no simulator booted** exits 3 with the step to boot one, as reload does.
+- **`hotswan run` tells a slow app from a missing plugin.** When the app started HotSwan's server but it did not
+  answer within 30 s, it no longer asks whether the plugin is applied.
+
 ## 2.4.3
 
 2.4.3 fixes `assembleRelease` in builds where AGP instruments your libraries' classes, which 2.4.2

@@ -97,6 +97,15 @@ internal enum class SkipReasonCode(val code: String, val reportedToUser: Boolean
   UNCOPYABLE_LOCAL_CLASS("UNCOPYABLE_LOCAL_CLASS", reportedToUser = true),
 
   /**
+   * The copy reaches a private field of a class (or file) from outside it, through Kotlin's synthetic accessor, and
+   * another field there can get one of the same name and type: a setter's name drops an `is` prefix, and both
+   * capitalize, so `isOpen` and `open` of one type both get `access$setOpen$p`, and the build fails with a platform
+   * declaration clash. See `ClassSplitter.fieldAccessorClashIn`. Reported: renaming one of the two makes it
+   * hot-reloadable.
+   */
+  FIELD_ACCESSOR_CLASH("FIELD_ACCESSOR_CLASH", reportedToUser = true),
+
+  /**
    * A `SyntheticAccessorLowering` assertion the sibling's `IMPLICIT_CAST` cannot prevent: a
    * synthesized `access$<member>` whose receiver is `<Class>_INTERP` (which extends `Any`) for a
    * member inherited from an external framework or library supertype ("Dispatch receiver type

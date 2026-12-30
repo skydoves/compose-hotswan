@@ -343,6 +343,6 @@ class LiteralDiffAnalyzerVfsTest : BasePlatformTestCase() {
     val failed = "LiteralDiffAnalyzer.structuralReloadFailed(changedFiles)"
     assertEquals("a cancelled, a thrown and a not-ok reload each put the diff baseline back", 3, code.split(failed).size - 1)
     assertTrue(code.contains("LiteralDiffAnalyzer.structuralReloadLanded(changedFiles)"))
-    assertTrue(code.indexOf("LiteralDiffAnalyzer.beginSave(changedFiles)") in 0 until code.indexOf("val literalGateOpen ="))
+    assertTrue(code.indexOf("LiteralDiffAnalyzer.beginSave(changedFiles)") in 0 until code.indexOf("hotReload.literalGateFor(changedFiles)"))
   }
 }

@@ -127,6 +127,31 @@ class GradleDiscoveryTest {
     assertNull(GradleDiscovery.route(modules, File(root, "src/main/kotlin/A.kt").path, preferOwningModule = true))
   }
 
+  @Test fun `a convention build's outputs are not part of the state, its sources and script plugins are`() {
+    val root = tmp.newFolder("outputs")
+    val home = tmp.newFolder("outputs-home")
+    File(root, "settings.gradle.kts").writeText("pluginManagement { includeBuild(\"build-logic\") }\ninclude(\":app\")")
+    File(root, "build-logic/settings.gradle.kts").apply { parentFile.mkdirs(); writeText("include(\":convention\")") }
+    File(root, "build-logic/convention/build.gradle.kts").apply { parentFile.mkdirs(); writeText("plugins { `kotlin-dsl` }") }
+    // Discovery's own run rewrites these: were they state, the state it records would be stale from the start.
+    val output = File(root, "build-logic/convention/build/classes/AppConvention.class").apply { parentFile.mkdirs(); writeText("a") }
+    val fingerprint = { GradleDiscovery.fingerprint(root, emptyList(), isolatedProjects = false, userHome = home) }
+    val before = fingerprint()
+    output.writeText("ab")
+    assertEquals("a subproject's build output", before, fingerprint())
+    File(root, "gradle/literal.gradle").apply { parentFile.mkdirs(); writeText("a") }
+    val withScript = fingerprint()
+    assertNotEquals("a script plugin under gradle/", before, withScript)
+    File(home, "gradle.properties").writeText("hotswan.literalPatching=false")
+    assertNotEquals("the user's gradle.properties", withScript, fingerprint())
+    // `buildSrc` builds with no script of its own, and its output is still its `build` directory.
+    File(root, "buildSrc/src/main/kotlin/Versions.kt").apply { parentFile.mkdirs(); writeText("a") }
+    val buildSrcOutput = File(root, "buildSrc/build/classes/Versions.class").apply { parentFile.mkdirs(); writeText("a") }
+    val withBuildSrc = fingerprint()
+    buildSrcOutput.writeText("ab")
+    assertEquals("buildSrc's output", withBuildSrc, fingerprint())
+  }
+
   @Test fun `a convention plugin in an included build is part of the state`() {
     val root = tmp.newFolder("build")
     File(root, "settings.gradle.kts").writeText("pluginManagement { includeBuild(\"convention\") }\ninclude(\":app\")")

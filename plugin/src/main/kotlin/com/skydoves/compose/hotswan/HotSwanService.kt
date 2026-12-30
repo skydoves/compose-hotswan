@@ -1439,29 +1439,41 @@ class HotSwanService(private val project: Project) : Disposable {
         // server accepts the frame too), and the aggregate stays conservative: any leg failing means `ok=false` and
         // the full-reload fallback. The `Interpreter.literalXxx` wrapper is in the compiled bytecode, so a patch
         // reaches it whatever the composable's shape; if the module did not enable literal wrapping,
-        // `moduleLiteralPatchingActive` returns false and the fast path is skipped. A body the instant reload
+        // `literalGateFor` closes and the fast path is skipped. A body the instant reload
         // installed is interpreted from the op-stream, whose constants never pass through the wrapper; the gate
         // after the analysis handles that.
         val literalPlan = planReloadTargets(settings.getSelectedSerials())
         // The gate's off state is logged separately from a decline, so "literal patching is off for this module" and
-        // "this edit was not literal-only" are distinguishable from outside the process.
+        // "this edit was not literal-only" are distinguishable from outside the process. A gate only Gradle can answer
+        // is resolved after the analysis, so a structural edit never waits on it: its decline says `gate=unasked`, and
+        // a close by Gradle logs the same gate-closed line.
         com.skydoves.compose.hotswan.analyzer.LiteralDiffAnalyzer.beginSave(changedFiles)
-        val literalGateOpen = settings.literalPatching && changedFiles.isNotEmpty() &&
-          changedFiles.all { hotReload.moduleLiteralPatchingActive(it) }
-        if (!literalGateOpen && changedFiles.isNotEmpty()) {
+        val literalGate = if (settings.literalPatching) hotReload.literalGateFor(changedFiles) { log(it) } else null
+        val logGateClosed = {
           log(
             "literal fast path not attempted (reason=gate-closed, " +
               "setting=${settings.literalPatching}) — using the structural reload",
           )
         }
-        if (literalGateOpen) {
+        if (literalGate == null || literalGate.open == false) {
+          if (changedFiles.isNotEmpty()) logGateClosed()
+        } else {
           try {
-            val lr = com.skydoves.compose.hotswan.analyzer.LiteralDiffAnalyzer.analyze(changedFiles, project)
-            if (!lr.isLiteralOnly || lr.changes.isEmpty()) {
+            val analyzed = com.skydoves.compose.hotswan.analyzer.LiteralDiffAnalyzer.analyze(changedFiles, project)
+            val literalOnly = analyzed.isLiteralOnly && analyzed.changes.isNotEmpty()
+            val closedByGradle = literalOnly && !literalGate.resolve()
+            if (closedByGradle) logGateClosed()
+            val lr = if (closedByGradle) {
+              com.skydoves.compose.hotswan.analyzer.LiteralDiffAnalyzer.AnalysisResult(false, declineReason = "gate-closed")
+            } else {
+              analyzed
+            }
+            if (!literalOnly) {
               // The decline the histogram is for. `no-reason` cannot happen through `analyze`; naming it is cheaper
               // than a reader wondering whether it can.
+              val unasked = if (literalGate.open == null) ", gate=unasked" else ""
               log(
-                "literal fast path declined (reason=${lr.declineReason ?: "no-reason"}) — " +
+                "literal fast path declined (reason=${lr.declineReason ?: "no-reason"}$unasked) — " +
                   "using the structural reload" + (lr.declineDetail?.let { ": $it" } ?: ""),
               )
             }

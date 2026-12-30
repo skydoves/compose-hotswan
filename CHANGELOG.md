@@ -12,6 +12,13 @@
   native, and HotSwan names the pair with the remedy: renaming one of the two makes it hot-reloadable. The check errs
   toward keeping a class native, so a pair that would have compiled (two different reference types, say) stays native
   too.
+- **The literal fast path works when a convention plugin applies HotSwan.** With HotSwan applied from `build-logic`,
+  no build script names it, and every literal edit took a full Gradle reload (`reason=gate-closed`). For a literal-only
+  edit in such a module the IDE plugin now asks Gradle, once per build-file state, and opens the fast path where
+  HotSwan's `literalPatching` is on and HotSwan instruments the module's compile. That answer also sees an opt-out no
+  script shows (a convention plugin's), so the fast path stays closed there. A module whose script names HotSwan costs
+  no Gradle run, and its answer now reads `hotswan.literalPatching` from `gradle.properties` and from an
+  `ORG_GRADLE_PROJECT_` variable, as Gradle does.
 - **Two CLI reloads in one project no longer fail each other.** `hotswan watch` beside a manual or MCP reload ran two
   Gradle builds in one directory, and one could fail on files the other was regenerating (a KSP task's outputs, for
   one). A reload or `hotswan run` now waits for the one before it, from its change scan to its screen check, and says

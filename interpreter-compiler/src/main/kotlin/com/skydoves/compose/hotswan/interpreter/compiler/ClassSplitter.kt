@@ -20,6 +20,7 @@ import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.backend.jvm.lower.getFileClassInfo
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
+import org.jetbrains.kotlin.descriptors.InlineClassRepresentation
 import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.IrStatement
@@ -66,9 +67,11 @@ import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpressionBody
 import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionReference
+import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrInstanceInitializerCall
 import org.jetbrains.kotlin.ir.expressions.IrRichFunctionReference
+import org.jetbrains.kotlin.ir.expressions.IrSetField
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
@@ -88,7 +91,16 @@ import org.jetbrains.kotlin.ir.types.IrTypeProjection
 import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.types.classifierOrNull
+import org.jetbrains.kotlin.ir.types.isBoolean
+import org.jetbrains.kotlin.ir.types.isByte
+import org.jetbrains.kotlin.ir.types.isChar
+import org.jetbrains.kotlin.ir.types.isDouble
+import org.jetbrains.kotlin.ir.types.isFloat
+import org.jetbrains.kotlin.ir.types.isInt
+import org.jetbrains.kotlin.ir.types.isLong
+import org.jetbrains.kotlin.ir.types.isMarkedNullable
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
+import org.jetbrains.kotlin.ir.types.isShort
 import org.jetbrains.kotlin.ir.types.makeNullable
 import org.jetbrains.kotlin.ir.util.SYNTHETIC_OFFSET
 import org.jetbrains.kotlin.ir.util.constructors
@@ -106,7 +118,9 @@ import org.jetbrains.kotlin.ir.validation.validateIr
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.ir.visitors.acceptVoid
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
+import org.jetbrains.kotlin.load.java.JvmAbi
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
@@ -1080,6 +1094,15 @@ internal class ClassSplitter(
     }
 
     var emitted = 0
+
+    // Part 1d's refusal, or `null`. A check that throws keeps the class native too: a miss here fails the build.
+    fun accessorClashOf(sibling: IrClass, file: IrFile, ownerLabel: String): SkipDecision? =
+      if (!fieldAccessorClashGuardEnabled()) {
+        null
+      } else {
+        runCatching { fieldAccessorClashIn(sibling, file) }
+          .fold({ clash -> clash?.let { fieldAccessorClash(ownerLabel, it) } }, { classifyThrow(it) })
+      }
     var droppedEmpty = 0
     val methodStats = CopyMethodStats()
     val fieldStats = CopyFieldStats()
@@ -1136,6 +1159,14 @@ internal class ClassSplitter(
           recordSkip(userClass, uncopyable)
           continue
         }
+        // Fail-safe guard, part 1d: the sibling reaches a private field whose accessor another field's can share; see
+        // [fieldAccessorClashIn].
+        val accessorClash = accessorClashOf(sibling, file, userClass.fqNameWhenAvailable?.asString() ?: userClass.name.asString())
+        if (accessorClash != null) {
+          restoreOriginalBodies(userClass)
+          recordSkip(userClass, accessorClash)
+          continue
+        }
         // Fail-safe guard, part 1b: the sibling built without throwing, but the backend may still reject
         // it later ("0 delegating ctor calls", verifier "Expected value generated with NEW", ill-typed or
         // unbound nodes). Run `validateIr` plus targeted structural checks before adding it; on failure,
@@ -1188,6 +1219,12 @@ internal class ClassSplitter(
       }
       if (!hasCopiedMembers) {
         droppedEmpty += 1
+        continue
+      }
+      val accessorClash = accessorClashOf(sibling, file, fileFacadeInternalName(file).replace('/', '.'))
+      if (accessorClash != null) {
+        restoreTopLevelBodies(fns)
+        recordFacadeSkip(file, accessorClash)
         continue
       }
       val invalid = validateSibling(sibling, "${fileFacadeSimpleName(file)}$INTERP_SUFFIX")
@@ -2810,6 +2847,153 @@ internal class ClassSplitter(
     return null
   }
 
+  /** A private field's synthetic accessor as Kotlin names it: its name, its [coarseJvmType] and whether it writes. */
+  private data class AccessorSignature(val name: String, val type: String, val write: Boolean)
+
+  /**
+   * Fail-safe guard, part 1d: a private field [sibling] reaches whose class or file has a twin, with the accessor
+   * signature they share, or `null`. [file] is the sibling's file, the only place an inline function reaching private
+   * fields can be.
+   *
+   * Code compiled in another JVM class than the one holding a private field reaches it through
+   * `access$<getter or setter name>$p` (`$cp` for a companion's field, which the backend moves into the outer class).
+   * The names come from `JvmAbi.getterName`/`setterName`: both capitalize and a setter's drops an `is` prefix, so
+   * `isOpen` and `open` both get `access$setOpen$p` and `Accent` and `accent` both get `access$getAccent$p`, and two
+   * such accessors of one JVM type in one class fail the build after this extension has run. A sibling is such code.
+   *
+   * A reached field with a twin is refused whoever reaches the twin and wherever the two accessors land. Both depend
+   * on what this check cannot see reliably: native code that compiles into classes of its own (a suspend lambda
+   * converted to a `fun interface`, a captured `crossinline` lambda, a nested class), and receivers the backend
+   * retargets (a copy's bound reference on the sibling gets its accessor in the user class). Types compare as coarsely
+   * ([coarseJvmType]). So this keeps native some classes that would have compiled, each with such a pair.
+   */
+  private fun fieldAccessorClashIn(sibling: IrClass, file: IrFile): Pair<AccessorSignature, Set<IrField>>? {
+    val reached = LinkedHashSet<Pair<IrField, Boolean>>()
+    forEachFieldReachedFrom(sibling, file) { field, write -> reached += field to write }
+    for ((field, write) in reached) {
+      val signature = accessorSignatureOf(field, write) ?: continue
+      val twins = twinsOf(field, signature)
+      if (twins.isNotEmpty()) return signature to (setOf(field) + twins)
+    }
+    return null
+  }
+
+  /** The other private fields of [field]'s class or file that Kotlin would give [signature] as well. */
+  private fun twinsOf(field: IrField, signature: AccessorSignature): List<IrField> {
+    val container = runCatching { field.parent }.getOrNull() as? IrDeclarationContainer ?: return emptyList()
+    return container.declarations
+      .flatMap { d -> if (d is IrProperty) listOfNotNull(d.backingField) else listOfNotNull(d as? IrField) }
+      .filter { other -> other !== field && isJvmPrivate(other) && accessorSignatureOf(other, signature.write) == signature }
+  }
+
+  /**
+   * Calls [onAccess] for each private field [sibling] reaches, as the backend will see the access: a call to a private
+   * default accessor becomes a field access (`JvmPropertiesLowering`), an inline function of [file] it calls compiles
+   * its body into it, and a property reference reaches the field from a class of its own or, inlined or under
+   * `isInitialized`, directly, through an accessor kotlinc may generate after its own clash check.
+   */
+  private fun forEachFieldReachedFrom(sibling: IrClass, file: IrFile, onAccess: (field: IrField, write: Boolean) -> Unit) {
+    fun privateDefault(fn: IrSimpleFunction?) = fn == null ||
+      (fn.origin == IrDeclarationOrigin.DEFAULT_PROPERTY_ACCESSOR && DescriptorVisibilities.isPrivate(fn.visibility))
+    fun reachable(field: IrField?): IrField? = field?.takeIf { isJvmPrivate(it) }
+
+    // Both ways: what a reference compiles to (a class calling an accessor, or a direct access) is decided later.
+    fun referenced(property: IrProperty?) {
+      val field = reachable(property?.backingField) ?: return
+      onAccess(field, false)
+      onAccess(field, true)
+    }
+    val inlined = HashSet<IrFunction>()
+    sibling.acceptChildrenVoid(object : IrVisitorVoid() {
+      override fun visitElement(element: IrElement) {
+        when (element) {
+          is IrSetField -> reachable(element.symbol.owner)?.let { onAccess(it, true) }
+          is IrGetField -> reachable(element.symbol.owner)?.let { onAccess(it, false) }
+          is IrCall -> {
+            val callee = element.symbol.owner
+            val property = callee.correspondingPropertySymbol?.owner
+            if (property != null && privateDefault(callee)) {
+              reachable(property.backingField)?.let { onAccess(it, property.setter?.symbol == element.symbol) }
+            }
+            if (callee.isInline && callee.fileOrNull === file && inlined.add(callee)) {
+              (originalBodies[callee] ?: callee.body)?.acceptVoid(this)
+            }
+          }
+          is org.jetbrains.kotlin.ir.expressions.IrPropertyReference -> referenced(element.symbol.owner)
+          is org.jetbrains.kotlin.ir.expressions.IrRichPropertyReference ->
+            referenced(element.reflectionTargetSymbol?.owner as? IrProperty)
+          else -> {}
+        }
+        element.acceptChildrenVoid(this)
+      }
+    })
+  }
+
+  /** Whether [field] is private in the class file: a `lateinit` property's field takes its setter's visibility. */
+  private fun isJvmPrivate(field: IrField): Boolean {
+    val property = field.correspondingPropertySymbol?.owner
+    val setter = property?.setter?.takeIf { property.isLateinit }
+    return DescriptorVisibilities.isPrivate(setter?.visibility ?: field.visibility)
+  }
+
+  /**
+   * The accessor Kotlin names for [field] for a read or [write] from another class, or `null` when it generates none:
+   * a `val`'s field is written directly (`visitSetField`) and a `const` is inlined. A companion's field lives in the
+   * outer class, hence `$cp` (a sibling never reaches an interface's companion, which keeps its own).
+   */
+  private fun accessorSignatureOf(field: IrField, write: Boolean): AccessorSignature? {
+    val property = field.correspondingPropertySymbol?.owner
+    if (if (write) property?.isVar == false else property?.isConst == true) return null
+    val suffix = when (val parent = runCatching { field.parent }.getOrNull()) {
+      is IrClass -> if (parent.isCompanion && parent.parent is IrClass) "\$cp" else "\$p"
+      is IrFile -> "\$p"
+      else -> return null
+    }
+    val name = field.name.asString()
+    val accessor = "access\$" + (if (write) JvmAbi.setterName(name) else JvmAbi.getterName(name)) + suffix
+    return AccessorSignature(accessor, coarseJvmType(field.type), write)
+  }
+
+  /**
+   * [type] as far as it tells two accessors apart for sure: its JVM primitive, or `L` for any reference. A value class
+   * is its underlying type, and a nullable one a reference. Two different reference types count as one, so such a
+   * pair is refused as though it clashed: erasure (bounds, arrays, function types) is where a finer check misses.
+   */
+  private fun coarseJvmType(type: IrType): String {
+    val underlying = (type.classOrNull?.owner?.valueClassRepresentation as? InlineClassRepresentation<IrSimpleType>)?.underlyingType
+    if (underlying != null) return if (type.isMarkedNullable()) "L" else coarseJvmType(underlying)
+    return when {
+      type.isBoolean() -> "Z"
+      type.isChar() -> "C"
+      type.isByte() -> "B"
+      type.isShort() -> "S"
+      type.isInt() -> "I"
+      type.isLong() -> "J"
+      type.isFloat() -> "F"
+      type.isDouble() -> "D"
+      else -> "L"
+    }
+  }
+
+  private fun fieldAccessorClash(ownerLabel: String, clash: Pair<AccessorSignature, Set<IrField>>): SkipDecision {
+    val (signature, fields) = clash
+    val names = fields.map { (it.correspondingPropertySymbol?.owner?.name ?: it.name).asString() }.distinct()
+    val container = when (val parent = runCatching { fields.first().parent }.getOrNull()) {
+      is IrClass -> parent.fqNameWhenAvailable?.asString() ?: parent.name.asString()
+      is IrFile -> fileFacadeInternalName(parent).replace('/', '.')
+      else -> ownerLabel
+    }
+    return SkipDecision(
+      SkipReasonCode.FIELD_ACCESSOR_CLASH,
+      detail = "HotSwan's copy of '$ownerLabel' reaches a private field of '$container' from outside it, and Kotlin " +
+        "names the accessors of ${names.joinToString(" and ") { "'$it'" }} alike ('${signature.name}'), which fails " +
+        "the build once both are reached from outside with one JVM type. '$ownerLabel' stays native: it runs as " +
+        "usual, and edits to it need a rebuild. Renaming one of them makes it hot-reloadable.",
+      stage = "validation",
+      exceptionClass = null,
+    )
+  }
+
   /**
    * A [SkipReasonCode.UNCOPYABLE_LOCAL_CLASS] refusal when [sibling] holds a copy of a local class from [userClass]'s
    * constructor code (a property initializer, an `init` block, a constructor default) that cannot compile to the
@@ -3880,6 +4064,13 @@ internal class ClassSplitter(
      */
     private fun uncopyableLocalClassGuardEnabled(): Boolean =
       System.getProperty("hotswan.test.uncopyableLocalClassGuard") != "false"
+
+    /**
+     * Test-only A/B switch for the [SkipReasonCode.FIELD_ACCESSOR_CLASH] refusal; `"false"` keeps the sibling.
+     * Read at call time; absent in every real build.
+     */
+    private fun fieldAccessorClashGuardEnabled(): Boolean =
+      System.getProperty("hotswan.test.fieldAccessorClashGuard") != "false"
 
     /**
      * From Kotlin 2.4, `JvmUpgradeCallableReferences` runs before the local class names are invented and builds a

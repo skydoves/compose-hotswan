@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- **A class with an `isX` and an `x` property no longer fails the build.** Two properties whose accessor names
+  collide, such as `isOpen` and `open` (both `setOpen`), `Accent` and `accent` (both `getAccent`), or two
+  `by mutableStateOf` properties named that way, failed with `Platform declaration clash` on an accessor such as
+  `access$setOpen$p`: HotSwan's copy reaches a private field from outside its class, and Kotlin gives that reach the
+  accessor name the other field's has. A class, object or file whose copy reaches a field of such a pair now stays
+  native, and HotSwan names the pair with the remedy: renaming one of the two makes it hot-reloadable. The check errs
+  toward keeping a class native, so a pair that would have compiled (two different reference types, say) stays native
+  too.
 - **Two CLI reloads in one project no longer fail each other.** `hotswan watch` beside a manual or MCP reload ran two
   Gradle builds in one directory, and one could fail on files the other was regenerating (a KSP task's outputs, for
   one). A reload or `hotswan run` now waits for the one before it, from its change scan to its screen check, and says

@@ -266,6 +266,9 @@ internal object SkipManifest {
     // The user can fix it in their own source; the remedy leads, inside the `JLabel` budget.
     SkipReasonCode.UNCOPYABLE_LOCAL_CLASS ->
       "declare the object its constructor creates as a named nested class to hot-reload it"
+    // The user can fix it in their own source; the remedy leads, inside the `JLabel` budget.
+    SkipReasonCode.FIELD_ACCESSOR_CLASH ->
+      "rename one of two properties whose JVM accessors share a name: `isOpen` and `open` are both `setOpen`"
     SkipReasonCode.INVALID_IR ->
       "the copy HotSwan built for it did not pass Kotlin's own IR validator"
     SkipReasonCode.EXTENSION_EXCEPTION ->

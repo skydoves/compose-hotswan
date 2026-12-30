@@ -18,22 +18,38 @@ package com.skydoves.compose.hotswan
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.security.MessageDigest
 
-/** One project of the build, as Gradle itself reported it ([GradleDiscovery]). */
+/**
+ * One project of the build, as Gradle itself reported it ([GradleDiscovery]). [literalPatching] is HotSwan's
+ * `literalPatching` value there, the one each compile it instruments is handed; `null` without HotSwan or when it could
+ * not be read, with [literalPatchingError] naming why.
+ */
 internal data class DiscoveredModule(
   val path: String,
   val dir: File,
   val plugins: List<String>,
   val tasks: List<String>,
+  val literalPatching: Boolean? = null,
+  val literalPatchingError: String? = null,
 ) {
   val isAndroidApp: Boolean get() = "com.android.application" in plugins
   val hasHotSwan: Boolean get() = GradleDiscovery.HOTSWAN_PLUGIN_ID in plugins || tasks.any { it.startsWith("hotReload") || it.startsWith("hotswanReload") }
   val androidReloadTasks: List<String> get() = tasks.filter { it.startsWith("hotReload") }
+
+  /**
+   * Whether HotSwan instruments a compile here: each compile it instruments registers a reload task of HotSwan's own
+   * type, the only `hotReload…` names [tasks] holds (an iOS simulator target its `hotswanReload<Target>Fast`, measured
+   * on 2.4.3). With `desktopEnabled` or `iosEnabled` off, or no debug variant, HotSwan is applied and its flag on, yet
+   * none is.
+   */
+  val instrumentsACompile: Boolean get() = tasks.any { it.startsWith("hotReload") || it.startsWith("hotswanReload") }
 }
 
 /**
@@ -83,6 +99,8 @@ internal object GradleDiscovery {
         dir = File(o["dir"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null),
         plugins = list("plugins"),
         tasks = list("tasks"),
+        literalPatching = (o["literalPatching"] as? JsonPrimitive)?.booleanOrNull,
+        literalPatchingError = (o["literalPatchingError"] as? JsonPrimitive)?.contentOrNull,
       )
     }
   }
@@ -96,15 +114,37 @@ internal object GradleDiscovery {
    * own module, when HotSwan is applied there.
    */
   fun route(modules: List<DiscoveredModule>, filePath: String, preferOwningModule: Boolean): String? {
-    val file = File(filePath).absoluteFile.normalize().path
-    // The root project is never a target, as in the build-script scan: its task path would be `::hotReload…`.
-    val owning = modules
-      .filter { it.path != ":" && file.startsWith(it.dir.absoluteFile.normalize().path + File.separator) }
-      .maxByOrNull { it.dir.path.length }
+    val owning = owningModule(modules, filePath)
     if (preferOwningModule) return owning?.takeIf { it.hasHotSwan }?.path
     val apps = modules.filter { it.path != ":" && it.isAndroidApp && it.androidReloadTasks.isNotEmpty() }
     if (owning != null && owning in apps) return owning.path
     return apps.singleOrNull()?.path
+  }
+
+  /**
+   * Whether the compile of [filePath]'s module wraps literals, as Gradle reported it: `false` for a module without
+   * HotSwan or where it instruments no compile ([DiscoveredModule.instrumentsACompile]), its
+   * [DiscoveredModule.literalPatching] otherwise, and `null` when no module owns the file or the value could not be read.
+   */
+  fun literalPatchingOf(modules: List<DiscoveredModule>, filePath: String): Boolean? {
+    val owning = owningModule(modules, filePath) ?: return null
+    return if (owning.hasHotSwan && owning.instrumentsACompile) owning.literalPatching else false
+  }
+
+  /** [filePath]'s module when it has HotSwan but Gradle could not report its `literalPatching`, else `null`. */
+  fun unreadLiteralPatching(modules: List<DiscoveredModule>, filePath: String): DiscoveredModule? =
+    owningModule(modules, filePath)?.takeIf { it.hasHotSwan && it.literalPatching == null }
+
+  /**
+   * The deepest module whose directory holds [filePath]. Never the root project, as in the build-script scan. Paths
+   * compare resolved: Gradle reports a module's real directory, and the IDE may name the file through a link.
+   */
+  private fun owningModule(modules: List<DiscoveredModule>, filePath: String): DiscoveredModule? {
+    fun resolved(f: File) = runCatching { f.canonicalPath }.getOrElse { f.absoluteFile.normalize().path }
+    val file = resolved(File(filePath))
+    return modules
+      .filter { it.path != ":" && file.startsWith(resolved(it.dir) + File.separator) }
+      .maxByOrNull { resolved(it.dir).length }
   }
 
   /**
@@ -121,8 +161,9 @@ internal object GradleDiscovery {
     modules: List<DiscoveredModule>,
     isolatedProjects: Boolean,
     environment: Map<String, String> = emptyMap(),
+    userHome: File = gradleUserHome(),
   ): String {
-    val files = inputFiles(baseDir, modules)
+    val files = inputFiles(baseDir, modules, userHome)
     val digest = MessageDigest.getInstance("SHA-256")
     digest.update(byteArrayOf(if (isolatedProjects) 1 else 0))
     for ((name, value) in environment.toSortedMap()) {
@@ -138,13 +179,28 @@ internal object GradleDiscovery {
 
   /** The newest modification time among [fingerprint]'s files, to tell a build file edited during the run. */
   fun newestInput(baseDir: File, modules: List<DiscoveredModule>): Long =
-    inputFiles(baseDir, modules).maxOfOrNull { if (it.isFile) it.lastModified() else 0L } ?: 0L
+    inputFiles(baseDir, modules, gradleUserHome()).maxOfOrNull { if (it.isFile) it.lastModified() else 0L } ?: 0L
 
-  private fun inputFiles(baseDir: File, modules: List<DiscoveredModule>): List<File> {
+  private fun inputFiles(baseDir: File, modules: List<DiscoveredModule>, userHome: File): List<File> {
+    // A project's output directory, not a source package that happens to be named `build`: discovery's own run
+    // rewrites a convention build's outputs, which would leave the state it records stale from the start.
+    fun isOutput(dir: File) = dir.name == "build" &&
+      listOf("build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle").any { File(dir.parentFile, it).isFile }
+    fun walk(dir: File): Sequence<File> {
+      // The walked build's own output too, which `buildSrc` has without a build script.
+      val output = File(dir, "build").absolutePath
+      return dir.walkTopDown()
+        .onEnter { it.absolutePath != output && !isOutput(it) && it.name != ".gradle" && !it.name.startsWith(".") }
+    }
     val files = buildList {
       listOf("settings.gradle.kts", "settings.gradle", "gradle.properties", "build.gradle.kts", "build.gradle")
         .forEach { add(File(baseDir, it)) }
+      // Gradle reads the user's properties over the project's ([usesIsolatedProjects]).
+      add(File(userHome, "gradle.properties"))
       File(baseDir, "gradle").listFiles { f -> f.name.endsWith(".versions.toml") }?.forEach { add(it) }
+      // Script plugins a build applies with `apply(from = …)`, kept in `gradle/` by convention.
+      walk(File(baseDir, "gradle")).filter { it.isFile && (it.name.endsWith(".gradle") || it.name.endsWith(".gradle.kts")) }
+        .forEach { add(it) }
       modules.forEach { m ->
         add(File(m.dir, "build.gradle.kts"))
         add(File(m.dir, "build.gradle"))
@@ -153,16 +209,14 @@ internal object GradleDiscovery {
         includedBuildDirs(baseDir)
       for (dir in builds.distinctBy { it.absolutePath }) {
         if (!dir.isDirectory) continue
-        // Only the build's own output directory is skipped, not a source package that happens to be named `build`.
-        val output = File(dir, "build").absolutePath
-        dir.walkTopDown()
-          .onEnter { it.absolutePath != output && it.name != ".gradle" && !it.name.startsWith(".") }
-          .filter { it.isFile }
-          .forEach { add(it) }
+        walk(dir).filter { it.isFile }.forEach { add(it) }
       }
     }
     return files.distinctBy { it.path }.sortedBy { it.path }
   }
+
+  /** Where Gradle keeps the user's `gradle.properties`. */
+  fun gradleUserHome(): File = File(System.getenv("GRADLE_USER_HOME") ?: (System.getProperty("user.home") + "/.gradle"))
 
   /** The directories `includeBuild("…")` names in the settings script, read as text (the discovery has not run yet). */
   fun includedBuildDirs(baseDir: File): List<File> {
@@ -180,7 +234,7 @@ internal object GradleDiscovery {
    */
   fun usesIsolatedProjects(
     baseDir: File,
-    userHome: File = File(System.getenv("GRADLE_USER_HOME") ?: (System.getProperty("user.home") + "/.gradle")),
+    userHome: File = gradleUserHome(),
   ): Boolean {
     fun read(dir: File, name: String): String? = File(dir, "gradle.properties").takeIf { it.isFile }?.let { file ->
       java.util.Properties().apply { file.inputStream().use { load(it) } }.getProperty(name)

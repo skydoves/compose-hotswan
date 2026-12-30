@@ -70,6 +70,24 @@ gradle.projectsEvaluated { g ->
       }
     } catch (Throwable ignored) {
     }
+    // The `literalPatching` value each compile HotSwan instruments is handed, read as the plugin reads it, however the
+    // build set it (a convention plugin, `-Photswan.literalPatching`). The IDE's literal fast path opens on it, and
+    // names the error when it could not be read. The extension is found by name: a second copy of the plugin in
+    // another classloader leaves its type unknown here.
+    def literalPatching = null
+    def literalPatchingError = null
+    try {
+      if (p.pluginManager.hasPlugin("com.github.skydoves.compose.hotswan.compiler")) {
+        def extension = p.extensions.findByName("hotSwanCompiler")
+        if (extension == null) {
+          literalPatchingError = "no hotSwanCompiler extension"
+        } else {
+          literalPatching = extension.literalPatching.getOrElse(false)
+        }
+      }
+    } catch (Throwable t) {
+      literalPatchingError = "${t.getClass().simpleName}: ${t.message}".toString()
+    }
     if (agpVersion == null) {
       ["com.android.application", "com.android.library", "com.android.kotlin.multiplatform.library"].each { id ->
         if (agpVersion != null) return
@@ -100,6 +118,8 @@ gradle.projectsEvaluated { g ->
       tasks         : taskNames,
       applicationId : applicationId,
       hotswanVersion: hotswanVersion,
+      literalPatching: literalPatching,
+      literalPatchingError: literalPatchingError,
     ]
   }
   def included = []

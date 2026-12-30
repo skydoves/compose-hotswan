@@ -2134,9 +2134,14 @@ class HotReloadService(private val project: Project) {
   /**
    * The build's modules as Gradle reports them ([GradleDiscovery]), read once per build-file state, or `null` when the
    * read failed (logged, and not retried until a build file or HotSwan's Environment Variables change). Holds the build
-   * permit and is cancelled like a reload: it is a Gradle build like any other.
+   * permit and is cancelled like a reload: it is a Gradle build like any other. [question] is what the scripts did not
+   * answer, for the log.
    */
-  private fun discoveredModules(baseDir: File, log: (String) -> Unit): List<DiscoveredModule>? {
+  private fun discoveredModules(
+    baseDir: File,
+    log: (String) -> Unit,
+    question: String = "which module reloads this file",
+  ): List<DiscoveredModule>? {
     val isolated = GradleDiscovery.usesIsolatedProjects(baseDir)
     // The Gradle runs HotSwan starts read these, and one can decide which modules apply HotSwan (#107).
     val environment = HotSwanSettings.getInstance(project).getCustomEnvMap()
@@ -2147,7 +2152,7 @@ class HotReloadService(private val project: Project) {
     if (discoveryFailedAt == stateBefore) return null
     val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
     val gradlew = File(baseDir, if (isWindows) "gradlew.bat" else "gradlew").takeIf { it.isFile } ?: run {
-      log("Cannot ask Gradle which module reloads this file: no Gradle wrapper in ${baseDir.path}")
+      log("Cannot ask Gradle $question: no Gradle wrapper in ${baseDir.path}")
       return null
     }
     val work = runCatching { java.nio.file.Files.createTempDirectory("hotswan-discovery").toFile() }.getOrNull() ?: return null
@@ -2157,7 +2162,7 @@ class HotReloadService(private val project: Project) {
       script.writeText(text)
       val out = File(work, "model.json")
       val output = File(work, "gradle.log")
-      log("Reading the Gradle project once to find the module that reloads this file (the build scripts do not say)...")
+      log("Reading the Gradle project once to ask $question (the build scripts do not say)...")
       val permit = gradleBuildPermit.acquire(::invocationCancelled) {
         log("Waiting for the previous Gradle build to finish before this one starts...")
       } ?: return null
@@ -2670,30 +2675,43 @@ class HotReloadService(private val project: Project) {
   }
 
   /**
-   * `true` if the module owning [filePath] has the literal-patch fast path active on the compiler side:
-   * the module or an `app`/`app-*` module applies the `hotSwanCompiler` plugin, and the file's module has
-   * no `hotSwanCompiler { literalPatching.set(false) }` (or `= false`) opt-out. Its bytecode then carries
-   * the `Interpreter.literalXxx(...)` wrappers, so a literal-only edit can be pushed directly.
+   * Whether every one of [changedFiles] is in a module whose compile wraps literals ([literalPatchingKnownIn]), for the
+   * literal fast path. What needs no Gradle run is decided here; a file only Gradle can answer for leaves the gate
+   * [LiteralGate.open] `null`, and [LiteralGate.resolve] asks it once, so a caller resolving only a literal-only edit
+   * spares every other save the `help` run. Call from the reload thread, never the EDT.
    */
-  fun moduleLiteralPatchingActive(filePath: String): Boolean {
-    val basePath = project.basePath ?: return false
+  fun literalGateFor(changedFiles: List<String>, log: (String) -> Unit): LiteralGate {
+    val basePath = project.basePath ?: return LiteralGate(false) { false }
     val baseDir = File(basePath).absoluteFile
     val appPropagation = anyAppModuleAppliesPlugin(baseDir)
-    var dir: File? = File(filePath).absoluteFile.parentFile
-    while (dir != null && dir.startsWith(baseDir)) {
-      val buildFile = File(dir, "build.gradle.kts").takeIf { it.isFile } ?: File(dir, "build.gradle").takeIf { it.isFile }
-      if (buildFile != null) {
-        return try {
-          val text = buildFile.readText()
-          if (!appPropagation && !moduleAppliesPlugin(buildFile)) return false
-          !Regex("""literalPatching\s*(?:\.set\(\s*false\s*\)|=\s*false)""").containsMatchIn(text)
-        } catch (_: Exception) {
-          false
-        }
+    val known = currentDiscovery(baseDir)
+    val environment = gradleEnvironment()
+    val answers = changedFiles.map { it to literalPatchingKnownIn(baseDir, it, appPropagation, known, environment) }
+    return literalGateOf(answers) { unknown ->
+      val asked = discoveredModules(baseDir, log, question = "whether this module's compile wraps literals")
+      if (asked == null) log("Gradle did not report whether this module's compile wraps literals; the literal fast path stays closed.")
+      val closing = closedByGradle(asked, unknown)
+      // A gate Gradle could not answer for is said so: it looks like a literal-off module otherwise.
+      closing?.let { file -> asked?.let { GradleDiscovery.unreadLiteralPatching(it, file) } }?.let { module ->
+        log(
+          "Could not read HotSwan's literalPatching of ${module.path} from Gradle " +
+            "(${module.literalPatchingError ?: "Gradle reported no value"}); the literal fast path stays closed there.",
+        )
       }
-      dir = dir.parentFile
+      closing == null
     }
-    return false
+  }
+
+  /** The environment HotSwan's Gradle runs see: the IDE's own, with the Environment setting over it. */
+  private fun gradleEnvironment(): Map<String, String> =
+    System.getenv() + HotSwanSettings.getInstance(project).getCustomEnvMap()
+
+  /** [discovery] while it still describes the build files as they are, else `null`. Never runs Gradle. */
+  private fun currentDiscovery(baseDir: File): List<DiscoveredModule>? {
+    val (fingerprint, modules) = discovery ?: return null
+    val isolated = GradleDiscovery.usesIsolatedProjects(baseDir)
+    val environment = HotSwanSettings.getInstance(project).getCustomEnvMap()
+    return modules.takeIf { fingerprint == GradleDiscovery.fingerprint(baseDir, modules, isolated, environment) }
   }
 
   /**
@@ -4601,6 +4619,93 @@ internal fun scriptAppliesHotSwan(buildScriptText: String): Boolean =
     buildScriptText.contains("hotswan.v2.interpreter-compiler") ||
     Regex("(^|\\n)\\s*hotSwanCompiler\\s*\\{").containsMatchIn(buildScriptText) ||
     Regex("(^|\\n)\\s*interpreter\\s*\\{").containsMatchIn(buildScriptText)
+
+/** [HotReloadService.literalGateFor]'s answer: [open] as known without Gradle, `null` until [resolve] asks it. */
+class LiteralGate internal constructor(val open: Boolean?, askGradle: () -> Boolean) {
+  private val asked by lazy(askGradle)
+
+  /** Whether the fast path may patch, asking Gradle (once) when only it can tell. */
+  fun resolve(): Boolean = open ?: asked
+}
+
+/**
+ * The gate from each changed file's answer without Gradle ([literalPatchingKnownIn]): closed by any `false` or no
+ * file, open when every file is `true`, else left to [askGradle] for the files only it can answer for.
+ */
+internal fun literalGateOf(answers: List<Pair<String, Boolean?>>, askGradle: (List<String>) -> Boolean): LiteralGate {
+  if (answers.isEmpty() || answers.any { it.second == false }) return LiteralGate(false) { false }
+  val unknown = answers.filter { it.second == null }.map { it.first }
+  if (unknown.isEmpty()) return LiteralGate(true) { true }
+  return LiteralGate(null) { askGradle(unknown) }
+}
+
+/** The first of [files] Gradle's report [asked] does not open the fast path for; `null` when it opens it for all. */
+internal fun closedByGradle(asked: List<DiscoveredModule>?, files: List<String>): String? =
+  files.firstOrNull { file -> asked?.let { GradleDiscovery.literalPatchingOf(it, file) } != true }
+
+/**
+ * Whether the module owning [filePath] wraps literals at compile time, so its bytecode carries the
+ * `Interpreter.literalXxx(...)` wrappers and a literal-only edit can be pushed directly; `null` when only asking
+ * Gradle can tell.
+ *
+ * Gradle's answer ([GradleDiscovery.literalPatchingOf]) decides wherever a current one exists: it is the value the
+ * compiler is handed, however the build set it (the module's script, a convention plugin, a property). Without one,
+ * the module's script does, with the `hotswan.literalPatching` property where the script leaves it
+ * ([scriptLiteralPatching]); only a script that does not show HotSwan leaves it to Gradle.
+ */
+internal fun literalPatchingKnownIn(
+  baseDir: File,
+  filePath: String,
+  appPropagation: Boolean,
+  knownModules: List<DiscoveredModule>?,
+  environment: Map<String, String>,
+  userHome: File = GradleDiscovery.gradleUserHome(),
+): Boolean? {
+  knownModules?.let { GradleDiscovery.literalPatchingOf(it, filePath) }?.let { return it }
+  return scriptLiteralPatching(baseDir, filePath, appPropagation, environment, userHome)
+}
+
+/**
+ * What the build script of [filePath]'s module says about literal wrapping, when HotSwan is applied there or by an
+ * `app`/`app-*` module's propagation ([appPropagation]): its `literalPatching.set(…)` (or `= …`), else the
+ * `hotswan.literalPatching` property ([literalPatchingProperty]), else `true`, the plugin's default. `null` when the
+ * script does not show HotSwan at all (a convention plugin applies it, or nothing does), or there is no readable script.
+ */
+private fun scriptLiteralPatching(
+  baseDir: File,
+  filePath: String,
+  appPropagation: Boolean,
+  environment: Map<String, String>,
+  userHome: File,
+): Boolean? {
+  var dir: File? = File(filePath).absoluteFile.parentFile
+  while (dir != null && dir.startsWith(baseDir)) {
+    val buildFile = File(dir, "build.gradle.kts").takeIf { it.isFile } ?: File(dir, "build.gradle").takeIf { it.isFile }
+    if (buildFile != null) {
+      val text = runCatching { buildFile.readText() }.getOrNull() ?: return null
+      if (!appPropagation && !scriptAppliesHotSwan(text)) return null
+      val set = Regex("""literalPatching\s*(?:\.set\(\s*(true|false)\s*\)|=\s*(true|false))""").find(text)
+      set?.let { return (it.groupValues[1] + it.groupValues[2]) == "true" }
+      return literalPatchingProperty(baseDir, environment, userHome) ?: true
+    }
+    dir = dir.parentFile
+  }
+  return null
+}
+
+/**
+ * `hotswan.literalPatching` as Gradle resolves it outside its command line, mapped as the plugin maps it (`toBoolean`,
+ * untrimmed, so the `true ` a properties file keeps reads `false` as it does there): an `ORG_GRADLE_PROJECT_` variable
+ * over the user's `gradle.properties` over the project's; `null` when none sets it.
+ */
+internal fun literalPatchingProperty(baseDir: File, environment: Map<String, String>, userHome: File): Boolean? {
+  environment["ORG_GRADLE_PROJECT_hotswan.literalPatching"]?.let { return it.toBoolean() }
+  return listOf(File(userHome, "gradle.properties"), File(baseDir, "gradle.properties")).firstNotNullOfOrNull { file ->
+    file.takeIf { it.isFile }
+      ?.let { runCatching { java.util.Properties().apply { it.inputStream().use { input -> load(input) } } }.getOrNull() }
+      ?.getProperty("hotswan.literalPatching")?.toBoolean()
+  }
+}
 
 /**
  * `true` if the project's application module applies the `hotSwanCompiler` plugin, in which case

@@ -170,6 +170,7 @@ internal class ScreenVerifier(private val out: Out) {
     }
     after.error?.let { problems += "after-screenshot failed: $it" }
     if (treeBefore.tree == null && treeBefore.error != null) problems += "no semantics: ${treeBefore.error}"
+    afterTreeProblem(treeBefore, tree)?.let { problems += it }
 
     val images = LinkedHashMap<String, File>()
     val writes = ArrayList<CompletableFuture<Void>>()
@@ -224,6 +225,20 @@ internal class ScreenVerifier(private val out: Out) {
   }
 
   companion object {
+    /**
+     * Why the text diff is missing when the screen was read before the push and not after it. Without this the
+     * result has no text diff and says nothing about it, which reads like "no text changed".
+     */
+    internal fun afterTreeProblem(before: TreeShot, after: TreeShot): String? {
+      if (before.tree?.available != true) return null
+      val tree = after.tree
+      return when {
+        tree == null -> "no semantics after the reload: ${after.error ?: "the app did not answer"}"
+        !tree.available -> "no semantics after the reload: ${tree.reason ?: "the app published none"}"
+        else -> null
+      }
+    }
+
     const val FIRST_FRAME_GRACE_MS: Long = 120
     const val LATE_FRAME_RETRY_MS: Long = 450
 

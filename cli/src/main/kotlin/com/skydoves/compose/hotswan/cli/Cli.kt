@@ -207,6 +207,13 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
         |  ui back | ui press <back|home|enter|tab|menu|recents|KEYCODE_…>
         |
         |Add --shot to tap, long-tap, type, scroll, scroll-to or press to save a screenshot once it settles.
+        |
+        |--target ios [--udid <UDID>] [--bundle-id <id>] drives an app on the iOS simulator through its
+        |own actions only: the simulator takes no taps at a point, swipes or key events from the CLI, and
+        |the iOS runtime publishes taps only, so tree, find, wait and tap work there; @x,y, scroll, type,
+        |long-tap, back and press say why they cannot, and scroll-to finds only a node already on screen. A
+        |Compose Desktop app does not publish its screen yet. Without --target, --udid or --bundle-id picks
+        |iOS and --device or --app Android; otherwise the target is picked as for `hotswan reload`.
       """.trimMargin(),
       "watch" to """
         |hotswan watch [--no-verify] [--restart] [--debounce 300ms]
@@ -220,6 +227,7 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
         |Every successful `hotswan ui` action is recorded per app session (by stable selectors, never node
         |ids). `journey save <name>` keeps the path to the current screen; `journey run <name>` walks it
         |again, waiting for each step's node. `hotswan run --journey <name>` launches onto that screen.
+        |Takes --target, --udid and --bundle-id as `hotswan ui` does.
       """.trimMargin(),
       "mcp" to """
         |hotswan mcp [--project <dir>] [--device <serial>] [--app <id>] [--target ios --udid <UDID> --bundle-id <id> --ios-entry <path>]
@@ -286,7 +294,7 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
         |without a plugins { } block, a HotSwan older than 2.3.0 already in the build, and a build with several
         |app modules and no --module. A version the build already pins wins over --plugin-version.
       """.trimMargin(),
-      "status" to "hotswan status\n\nThe device, the running app and the last reload.",
+      "status" to "hotswan status [--target android|desktop|ios] [--udid <UDID>] [--bundle-id <id>]\n\nThe device, the running app and the last reload, on the chosen target.",
       "devices" to "hotswan devices\n\nAndroid devices, booted iOS simulators and a running desktop app.",
     )
   }

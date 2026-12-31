@@ -29,7 +29,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -50,14 +49,24 @@ class FailureAnswersTest {
   private val one = Simulator("AAAA", "iPhone 16", "iOS 18.2")
   private val two = Simulator("BBBB", "iPhone 16 Pro", "iOS 18.2")
 
-  @Test fun `a named simulator is used without asking simctl`() {
-    assertEquals(
-      "CCCC",
-      Simctl.pickUdid("CCCC") {
-        fail("simctl was asked although --udid was given")
-        emptyList()
-      },
-    )
+  @Test fun `a named simulator must be booted`() {
+    assertEquals("BBBB", Simctl.pickUdid("BBBB") { listOf(one, two) })
+    val e = runCatching { Simctl.pickUdid("CCCC") { listOf(one) } }.exceptionOrNull() as CliFailure
+    assertEquals(ExitCode.NOT_READY, e.code)
+    assertEquals("Simulator CCCC is not booted. Booted: iPhone 16 AAAA.", e.message)
+    assertTrue(e.remedy.orEmpty(), e.remedy.orEmpty().contains("xcrun simctl boot CCCC"))
+    assertEquals("Simulator CCCC is not booted.", (runCatching { Simctl.pickUdid("CCCC") { emptyList() } }.exceptionOrNull() as CliFailure).message)
+    // simctl that could not be asked is no answer: the step that needs the simulator says what failed.
+    assertEquals("CCCC", Simctl.pickUdid("CCCC") { null })
+    // simctl takes a udid in any case; the canonical one is what the data paths and lsof name.
+    assertEquals("BBBB", Simctl.pickUdid("bbbb") { listOf(one, two) })
+  }
+
+  @Test fun `a simctl that could not be asked is not "no simulator booted"`() {
+    val e = runCatching { Simctl.pickUdid(null) { null } }.exceptionOrNull() as CliFailure
+    assertEquals(ExitCode.NOT_READY, e.code)
+    assertEquals("Could not ask simctl which simulators are booted.", e.message)
+    assertTrue(e.remedy.orEmpty(), e.remedy.orEmpty().contains("xcode-select -p"))
   }
 
   @Test fun `the only booted simulator is picked`() {
@@ -159,7 +168,13 @@ class FailureAnswersTest {
     assertNull("screenshot has no --bundle-id", shot.value("bundle-id"))
     assertNull("screenshot has no --ios-entry", shot.value("ios-entry"))
 
-    for (tool in listOf("hotswan_status", "hotswan_ui_tree", "hotswan_logs", "hotswan_run")) {
+    // `ui`, `journey` and `status` act on the server's simulator app; `logs` and `run` are Android commands.
+    for (tool in listOf("hotswan_status", "hotswan_ui_tree", "hotswan_ui_tap", "hotswan_ui_wait", "hotswan_journey")) {
+      val p = parsed(iosServer.commandLine(tool, args()))
+      assertEquals(tool, listOf("ios", "SIM", "com.example"), listOf(p.value("target"), p.value("udid"), p.value("bundle-id")))
+      assertNull("$tool got --ios-entry", p.value("ios-entry"))
+    }
+    for (tool in listOf("hotswan_logs", "hotswan_run", "hotswan_doctor")) {
       val p = parsed(iosServer.commandLine(tool, args()))
       assertNull("$tool got --target", p.value("target"))
       assertNull("$tool got --udid", p.value("udid"))
@@ -172,6 +187,18 @@ class FailureAnswersTest {
     assertEquals("desktop", r.value("target"))
     assertEquals(":feature", r.value("module"))
     assertEquals("staging", r.value("variant"))
+  }
+
+  @Test fun `a call naming a simulator or a bundle id acts on iOS whatever the server was started with`() {
+    val androidServer = McpCommand(tmp.root, PrintStream(ByteArrayOutputStream()), targetOptions = mapOf("target" to "android"))
+    for (tool in listOf("hotswan_ui_tree", "hotswan_status", "hotswan_journey", "hotswan_reload", "hotswan_screenshot")) {
+      val extra = if (tool == "hotswan_journey") arrayOf<Pair<String, Any>>("action" to "list") else emptyArray()
+      assertEquals(tool, "ios", parsed(androidServer.commandLine(tool, args("udid" to "SIM", *extra))).value("target"))
+    }
+    assertEquals("ios", parsed(androidServer.commandLine("hotswan_ui_tap", args("bundleId" to "com.x", "selector" to "Go"))).value("target"))
+    // Its own target still wins, and a call that names neither keeps the server's.
+    assertEquals("desktop", parsed(androidServer.commandLine("hotswan_ui_tree", args("udid" to "SIM", "target" to "desktop"))).value("target"))
+    assertEquals("android", parsed(androidServer.commandLine("hotswan_ui_tree", args())).value("target"))
   }
 
   @Test fun `edited files stay after the option marker`() {

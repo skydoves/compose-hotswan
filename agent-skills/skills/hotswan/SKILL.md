@@ -21,7 +21,8 @@ convention plugin that checks `-Psome.flag=true`), pass it to every command with
 
 ## The loop
 
-1. Make sure the app is running: `hotswan status` (exit 0) or start it with `hotswan run`.
+1. Make sure the app is running: `hotswan status` (exit 0; add `--target desktop` or `--target ios` for those apps)
+   or start it with `hotswan run` (Android; run a desktop or iOS app the way you usually do).
 2. Edit the code.
 3. `hotswan reload --json` (optionally name the edited files: `hotswan reload path/to/File.kt --json`).
 4. Read the result:
@@ -32,8 +33,8 @@ convention plugin that checks `-Psome.flag=true`), pass it to every command with
      screen that uses the edited code (see below) and look again with `hotswan screenshot`. It is only
      evidence when `screen.compared` is true and `screen.beforeCapturedBeforePush` is not false.
    - `screen.notChecked`: the reload landed, but the screen was not compared (its value says why: a Compose
-     Desktop window, the iOS simulator, a locked device, or `--no-verify`). `screen.changed` is then null, not
-     evidence either way: look at the app, or take `hotswan screenshot` where it is supported.
+     Desktop window, an iOS app the CLI could not find, a locked device, or `--no-verify`). `screen.changed` is
+     then null, not evidence either way: look at the app, or take `hotswan screenshot` where it is supported.
    - `outcome: NO_CHANGES`: no file changed since the last reload. If you did edit, name the file:
      `hotswan reload path/to/File.kt`.
    - `outcome: NO_CODE_CHANGE`: the compiled code did not change (a comment edit, or the app already has
@@ -41,7 +42,8 @@ convention plugin that checks `-Psome.flag=true`), pass it to every command with
    - `outcome: COMPILE_ERROR`: fix `errors[]` (file, line, message) and reload again.
    - `outcome: RESTART_REQUIRED` (exit 4) or `APP_CRASHED`, or `warnings` about resource/manifest edits:
      `hotswan reload --restart` rebuilds, relaunches and walks back to the same screen (outcome
-     `RESTARTED`). Trust its `screen` result only when `restart.returned` is true.
+     `RESTARTED`). Trust its `screen` result only when `restart.returned` is true. Android only: on the iOS
+     simulator relaunch the app as its `remedy` says (Xcode, or `xcrun simctl launch`).
    - `outcome: NOT_RELOADABLE` (exit 4) with a warning that a module "does not apply HotSwan": run the command
      in `remedy` (`hotswan setup --apply --module <path>`), then `hotswan run`. For resource or build edits,
      use `hotswan reload --restart`.
@@ -80,5 +82,14 @@ or its next step, nothing moved, a wait timed out).
 After you change build files (including `hotswan setup`), run `hotswan run` before the next reload.
 
 Resource value edits (`res/values/*.xml`), manifest and build file edits are not hot reloaded live; use
-`hotswan reload --restart` (it walks back to the screen) or `hotswan run`. The screen check, `ui` and `status` are Android-only; `screenshot`
-also works on a booted iOS simulator (`--target ios`).
+`hotswan reload --restart` (it walks back to the screen) or `hotswan run`; both are Android only.
+
+On the iOS simulator (`--target ios`, with `--udid` when several are booted) `reload` compares the screen as on
+Android, and `status`, `screenshot`, `ui tree`, `find`, `wait`, `tap` and `journey` work too. `ui` there goes
+through the app's own actions only, and the iOS runtime publishes taps only: there is no tap at a point
+(`@x,y`), no `scroll`, `type`, `long-tap`, `back` or `press`, and `scroll-to` finds only a node already on
+screen (each answers with the reason). Tap the app's own back button by its text, and reach a node off screen
+by tapping what leads to it. A system dialog (a permission prompt) is not part of the app's screen and cannot
+be tapped. On a desktop app (`--target desktop`) only `reload` and `status` work: the desktop runtime does not
+publish its screen yet, so `ui` and `journey run` refuse with the reason (exit 3; exit 2 for `press`, `back`
+or a point), and the CLI takes no screenshot of a desktop window, so look at the window itself.

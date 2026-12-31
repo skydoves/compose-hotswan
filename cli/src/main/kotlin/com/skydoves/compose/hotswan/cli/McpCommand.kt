@@ -62,7 +62,7 @@ internal class McpCommand(
   private val targetOptions: Map<String, String> = emptyMap(),
 ) {
 
-  private class Tool(
+  private data class Tool(
     val name: String,
     val description: String,
     val properties: Map<String, JsonObject>,
@@ -82,11 +82,20 @@ internal class McpCommand(
 
   private fun flag(a: JsonObject, key: String, option: String = key): List<String> = if (a.bool(key) == true) listOf("--$option") else emptyList()
 
+  /**
+   * A call's target: its own `target`, else iOS when it names a simulator or a bundle id. Those name iOS outright,
+   * and without the target they would lose to a server started with `--target android` or `--app`.
+   */
+  private fun callTarget(a: JsonObject): List<String> = opt(a, "target").ifEmpty {
+    if (opt(a, "udid").isNotEmpty() || opt(a, "bundleId").isNotEmpty()) listOf("--target", "ios") else emptyList()
+  }
+
   private val targetProp = prop("string", "android, desktop or ios (default: the server's --target, else the one running: an Android device, a desktop app, a booted simulator).") {
     put("enum", JsonArray(listOf("android", "desktop", "ios").map(::JsonPrimitive)))
   }
   private val udidProp = prop("string", "The iOS simulator, when several are booted.")
   private val shotProp = prop("boolean", "Return a screenshot once the screen settles.")
+  private val bundleIdProp = prop("string", "The iOS app's bundle id, when several apps on the simulator run HotSwan.")
 
   private val tools: List<Tool> = listOf(
     Tool(
@@ -102,12 +111,12 @@ internal class McpCommand(
         "variant" to prop("string", "The build variant, remembered per module."),
         "target" to targetProp,
         "udid" to udidProp,
-        "bundleId" to prop("string", "The iOS app's bundle id."),
+        "bundleId" to bundleIdProp,
       ),
       argv = { a ->
         listOf("reload") +
           (if (a.bool("verify") == false) listOf("--no-verify") else emptyList()) +
-          flag(a, "restart") + opt(a, "module") + opt(a, "variant") + opt(a, "target") + opt(a, "udid") + opt(a, "bundleId", "bundle-id") +
+          flag(a, "restart") + opt(a, "module") + opt(a, "variant") + callTarget(a) + opt(a, "udid") + opt(a, "bundleId", "bundle-id") +
           a.strings("files").let { if (it.isEmpty()) it else listOf("--") + it }
       },
       images = { doc -> listOfNotNull(doc.path("screen", "images", "compare"), doc.path("screen", "images", "zoom")) },
@@ -130,7 +139,7 @@ internal class McpCommand(
       "hotswan_screenshot",
       "Capture the current screen of the running app.",
       mapOf("target" to targetProp, "udid" to udidProp),
-      argv = { a -> listOf("screenshot") + opt(a, "target") + opt(a, "udid") },
+      argv = { a -> listOf("screenshot") + callTarget(a) + opt(a, "udid") },
       images = { doc -> listOfNotNull(doc.str("path")) },
     ),
     Tool(
@@ -233,7 +242,15 @@ internal class McpCommand(
     ),
     Tool("hotswan_status", "The device, the running app and the last reload.", emptyMap(), argv = { listOf("status") }),
     Tool("hotswan_doctor", "Check everything a reload needs (Java, adb, device, plugin, app, versions), with fixes.", emptyMap(), argv = { listOf("doctor") }),
-  )
+  ).map { t ->
+    // `ui`, `journey` and `status` take the target options too; a call names its app like a reload call does.
+    // They go before the command words, so they never land after a selector's `--`.
+    if (t.name !in PER_CALL_TARGET) return@map t
+    t.copy(
+      properties = t.properties + mapOf("target" to targetProp, "udid" to udidProp, "bundleId" to bundleIdProp),
+      argv = { a -> callTarget(a) + opt(a, "udid") + opt(a, "bundleId", "bundle-id") + t.argv(a) },
+    )
+  }
 
   /**
    * Reads requests until stdin closes. Tool calls run one at a time on a worker, so `ping` and cancellation are
@@ -411,11 +428,17 @@ internal class McpCommand(
     /** Images above this are left out of an answer; the text still names the file. */
     const val MAX_IMAGE_BYTES: Long = 3L * 1024 * 1024
 
+    /** The tools whose command takes [UiCommand.TARGET_OPTIONS] per call, beside the server's own. */
+    private val PER_CALL_TARGET: Set<String> = setOf(
+      "hotswan_ui_tree", "hotswan_ui_tap", "hotswan_ui_type", "hotswan_ui_scroll", "hotswan_ui_scroll_to", "hotswan_ui_wait",
+      "hotswan_ui_press", "hotswan_journey", "hotswan_status",
+    )
+
     /** The server-level target options each tool's command takes (`hotswan screenshot` has no --bundle-id). */
     val TARGET_OPTIONS: Map<String, Set<String>> = mapOf(
       "hotswan_reload" to setOf("target", "udid", "bundle-id", "ios-entry"),
       "hotswan_screenshot" to setOf("target", "udid"),
-    )
+    ) + PER_CALL_TARGET.associateWith { UiCommand.TARGET_OPTIONS }
 
     /** The `--shot` a ui action returns. */
     private val SCREENSHOT: (JsonObject) -> List<String> = { doc -> listOfNotNull(doc.str("screenshot")) }

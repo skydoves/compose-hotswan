@@ -64,6 +64,59 @@ class JourneyAndMcpTest {
   }
 
   @Test
+  fun aButtonCarryingItsLabelsTextIsNamedByIt() {
+    // The iOS accessibility mirror's shape: the button holds its child's label too, so "Accept" matches both.
+    val ios = UiTree.parse(
+      """
+      {"nodes":[
+        {"id":1,"parentId":-1,"bounds":[0,0,1206,2622],"actions":[]},
+        {"id":2,"parentId":1,"text":"Accept","role":"Button","bounds":[620,2330,970,2446],"actions":["OnClick"]},
+        {"id":3,"parentId":2,"text":"Accept","bounds":[700,2360,890,2416],"actions":[]},
+        {"id":4,"parentId":1,"text":"Schedule","role":"Header","bounds":[400,200,800,316],"actions":[]},
+        {"id":5,"parentId":1,"text":"Schedule","role":"Button","bounds":[0,2390,300,2506],"actions":["OnClick"]}
+      ],"available":true}
+      """.trimIndent(),
+    )
+    assertEquals("text=Accept", Journeys.stableSelector(ios, ios.node(2)!!))
+    // Two matches that act on different nodes stay ambiguous.
+    assertEquals("@150,2448", Journeys.stableSelector(ios, ios.node(5)!!))
+  }
+
+  @Test
+  fun aContainerNothingClicksIsNamedByItsOnlyLabel() {
+    // A scrolled list: the label acts on itself, not on the list, yet it is the one match, so a replayed
+    // `ui scroll text=Featured` finds the list through it as it did before taps judged by their target.
+    val list = UiTree.parse(
+      """
+      {"nodes":[
+        {"id":1,"parentId":-1,"bounds":[0,0,1080,2400],"actions":[]},
+        {"id":2,"parentId":1,"bounds":[0,200,1080,2400],"actions":["ScrollBy"]},
+        {"id":3,"parentId":2,"text":"Featured","bounds":[0,200,1080,300],"actions":[]}
+      ],"available":true}
+      """.trimIndent(),
+    )
+    assertEquals("text=Featured", Journeys.stableSelector(list, list.node(2)!!))
+  }
+
+  @Test
+  fun aLabelOfAnotherClickableInsideTheTappedRowIsNotItsName() {
+    // Replayed, `text=Edit` would tap the Edit button, not the row; "Profile" also names a header.
+    val row = UiTree.parse(
+      """
+      {"nodes":[
+        {"id":1,"parentId":-1,"bounds":[0,0,1080,2400],"actions":[]},
+        {"id":2,"parentId":1,"bounds":[0,400,1080,600],"actions":["OnClick"]},
+        {"id":3,"parentId":2,"text":"Edit","bounds":[900,450,1060,550],"actions":["OnClick"]},
+        {"id":4,"parentId":2,"text":"Profile","bounds":[0,450,400,550],"actions":[]},
+        {"id":7,"parentId":1,"text":"Profile","role":"Header","bounds":[0,100,400,200],"actions":[]}
+      ],"available":true}
+      """.trimIndent(),
+    )
+    assertEquals("@540,500", Journeys.stableSelector(row, row.node(2)!!))
+    assertEquals("text=Edit", Journeys.stableSelector(row, row.node(3)!!))
+  }
+
+  @Test
   fun aTrailBelongsToOneAppSession() {
     val j = Journeys(Workspace(tmp.newFolder("p")))
     j.record("s1", "com.example", Step.of("tap", positionals = listOf("text=Bulbasaur")))
@@ -77,6 +130,35 @@ class JourneyAndMcpTest {
     j.record("s2", "com.example", Step.of("tap", positionals = listOf("text=Ivysaur")))
     j.record("s2", "com.example", Step.of("press", positionals = listOf("back")))
     assertEquals(3, j.trail("s2").size)
+  }
+
+  @Test
+  fun eachAppOnEachDeviceKeepsItsOwnTrail() {
+    val j = Journeys(Workspace(tmp.newFolder("slots")))
+    val android = Journeys.androidSlot("emulator-5554", "com.example")
+    j.record("a1", android, Step.of("tap", positionals = listOf("text=Bulbasaur")))
+    j.record("i1", "ios:SIM:com.example", Step.of("tap", positionals = listOf("text=Schedule")))
+    // The iOS tap did not erase the Android path that `reload --restart` walks back.
+    assertEquals(listOf("ui tap -- text=Bulbasaur"), j.trail("a1").map { it.toString() })
+    assertEquals(listOf("ui tap -- text=Schedule"), j.trail("i1").map { it.toString() })
+    // Only the least recently driven slot beyond the kept ones is forgotten.
+    for (i in 1..Journeys.KEPT_SLOTS) j.record("x$i", "android:serial$i:com.example", Step.of("press", positionals = listOf("back")))
+    assertTrue(j.trail("a1").isEmpty())
+    assertEquals(1, j.trail("x1").size)
+  }
+
+  @Test
+  fun aTrailFileFromBeforeSlotsIsStillRead() {
+    val ws = Workspace(tmp.newFolder("old"))
+    ws.ensure()
+    File(ws.cliDir, "trail.json").writeText("""{"session":"s1","app":"com.example","steps":[["ui","tap","--","text=Bulbasaur"]]}""")
+    val j = Journeys(ws)
+    assertEquals(listOf("ui tap -- text=Bulbasaur"), j.trail("s1").map { it.toString() })
+    // The same process recording again carries the old path into its slot: `journey save` keeps both steps.
+    j.record("s1", Journeys.androidSlot("emulator-5554", "com.example"), Step.of("press", positionals = listOf("back")))
+    assertEquals(listOf("ui tap -- text=Bulbasaur", "ui press -- back"), j.trail("s1").map { it.toString() })
+    j.record("s2", "ios:SIM:com.example", Step.of("tap", positionals = listOf("text=Schedule")))
+    assertEquals(2, j.trail("s1").size)
   }
 
   @Test

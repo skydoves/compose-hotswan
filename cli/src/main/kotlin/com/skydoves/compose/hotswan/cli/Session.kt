@@ -51,6 +51,9 @@ internal class CliFailure(
 
 internal enum class Target { ANDROID, DESKTOP, IOS }
 
+/** For an in-process step that replays on Android only (`run --journey`, `reload --restart`): never a guess. */
+internal val ANDROID_TARGET: List<String> = listOf("--target", "android")
+
 /** The running app the CLI talks to on an Android device. */
 internal data class AndroidApp(
   val serial: String,
@@ -420,19 +423,69 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
     requireWorkspace().setState(mapOf(key to "$sinceMs|$sessionId", "tree:$key" to Changes.encodeSignatures(Changes.signatures(model))))
   }
 
-  fun target(): Target = when (args.value("target")?.lowercase()) {
+  /** The running app on the chosen target ([target]) that `ui`, `journey` and `status` act on. */
+  fun drivenApp(): DrivenApp = when (target()) {
+    Target.ANDROID -> {
+      val adb = requireAdb()
+      DrivenApp.Android(adb, androidApp(device().serial))
+    }
+    Target.IOS -> iosApp()
+    Target.DESKTOP -> desktopApp()
+  }
+
+  /**
+   * The HotSwan app on the chosen simulator: `--bundle-id`, else the one app there that serves its published port. A
+   * port file outlives its app and every simulator shares the host's ports, so only a port its own app serves counts.
+   */
+  fun iosApp(): DrivenApp.Ios {
+    val sims = Simctl.bootedSimulatorsOrNull()
+    val udid = Simctl.pickUdid(args.value("udid")) { sims }
+    val sim = sims?.firstOrNull { it.udid == udid }?.name ?: udid
+    val lookup = Simctl.portOwnerLookup()
+    // Said once per lookup, not per port: the app found may be another simulator's, and no crash check can run.
+    if (lookup.blind != null && (sims?.size ?: 0) > 1) {
+      out.progress("! Could not ask which process serves each port (${lookup.blind}); with several simulators booted the app found may be another simulator's.")
+    }
+    val server = pickIosServer(udid, sim, args.value("bundle-id"), Simctl.hotswanServers(udid), lookup.ownerOf)
+    return DrivenApp.Ios(udid, sim.takeIf { it != udid }, server, workspace?.dir ?: File(System.getProperty("java.io.tmpdir")))
+  }
+
+  /**
+   * Where [app]'s HotSwan server answers now. A full simulator leg warm-restarts the app onto a new framework whose
+   * server binds while the old image's server still holds its port, and the old one closes after the swap. So after
+   * a reload the app answers on another port than the one it was found on, and the port file names the new one.
+   */
+  fun iosServerNow(app: DrivenApp.Ios): IosServer =
+    pickIosServer(app.udid, app.simulatorName ?: app.udid, app.id, Simctl.hotswanServers(app.udid), Simctl.portOwnerLookup().ownerOf)
+
+  /** The Compose Desktop app answering on HotSwan's desktop port. */
+  fun desktopApp(): DrivenApp.Desktop {
+    val heartbeat = AppSocket(Protocol.DEFAULT_DESKTOP_PORT).heartbeat() ?: throw CliFailure(
+      ExitCode.NOT_READY,
+      "No Compose Desktop app with HotSwan answers on 127.0.0.1:${Protocol.DEFAULT_DESKTOP_PORT}.",
+      "Start it (`./gradlew <app>:run`, or from the IDE) with the HotSwan Gradle plugin applied.",
+    )
+    return DrivenApp.Desktop(heartbeat)
+  }
+
+  private var chosenTarget: Target? = null
+
+  /** The target this command acts on, decided once: a guess is printed, and printing it twice reads as two guesses. */
+  fun target(): Target = chosenTarget ?: when (args.value("target")?.lowercase()) {
     null, "", "android" -> if (args.value("target") == null) autoTarget() else Target.ANDROID
     "desktop", "jvm" -> Target.DESKTOP
     "ios", "ios-simulator", "simulator" -> Target.IOS
     else -> throw UsageException("--target must be android, desktop or ios")
-  }
+  }.also { chosenTarget = it }
 
   /**
    * Android when a device is online; otherwise a running desktop app; otherwise a booted simulator.
    * Explicit `--target` always wins, so a machine with all three is never guessed at silently: the
-   * guess is printed.
+   * guess is printed. An option only one target takes names that target too.
    */
   private fun autoTarget(): Target {
+    val iosOption = args.value("udid") != null || args.value("bundle-id") != null || args.value("ios-entry") != null
+    namedTarget(args.value("device") != null || args.value("app") != null, iosOption)?.let { return it }
     val adb = adbOrNull()
     if (adb != null && adb.devices().any { it.online }) return Target.ANDROID
     if (AppSocket(Protocol.DEFAULT_DESKTOP_PORT).heartbeat() != null) {
@@ -448,6 +501,76 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
 
   companion object {
     fun androidBaselineKey(serial: String, packageName: String): String = "baseline:android:$serial:$packageName"
+
+    /**
+     * The target an option only one target takes names: `--device`/`--app` Android, `--udid`/`--bundle-id`/`--ios-entry` iOS.
+     * Guessing past them would act on an app the user did not name. Both, or neither, leave it to the guess.
+     */
+    fun namedTarget(androidOption: Boolean, iosOption: Boolean): Target? = when {
+      androidOption && !iosOption -> Target.ANDROID
+      iosOption && !androidOption -> Target.IOS
+      else -> null
+    }
+
+    /**
+     * The servers that still own their port: of the files naming one port, the newest ([servers] are newest first).
+     * The runtime writes the file once it has bound the port, and one process binds a port at a time, so an older
+     * file naming the same port is a stopped app's, even while that port answers for another app.
+     */
+    fun portOwners(servers: List<IosServer>): List<IosServer> = servers.filter { it.port != IosServer.NO_PORT }.distinctBy { it.port }
+
+    /**
+     * The servers on simulator [udid] whose own app serves their port now ([ownerOf]), each with that process's pid.
+     * Every simulator shares the host's ports, so a port that answers can be another simulator's app.
+     */
+    fun liveIosServers(udid: String, servers: List<IosServer>, ownerOf: (Int) -> PortOwner?): List<IosServer> =
+      portOwners(servers).mapNotNull { s -> ownerOf(s.port)?.takeIf { it.isApp(udid, s.bundleId) }?.let { s.copy(pid = it.pid) } }
+
+    /**
+     * The one app on simulator [sim] ([udid]) to drive: [wanted], else the only app that serves its port
+     * ([liveIosServers]). Each failure names what was found and the step that fixes it.
+     */
+    fun pickIosServer(udid: String, sim: String, wanted: String?, servers: List<IosServer>, ownerOf: (Int) -> PortOwner?): IosServer {
+      val live = liveIosServers(udid, servers, ownerOf)
+      val chosen = live.filter { wanted == null || it.bundleId == wanted }.distinctBy { it.bundleId }
+      chosen.singleOrNull()?.let { return it }
+      val launch = { bundle: String -> "Launch it (from Xcode, or `xcrun simctl launch $udid $bundle`), then try again." }
+      val stopped = servers.firstOrNull { it.bundleId == (wanted ?: servers.firstOrNull()?.bundleId) }
+      val holder = stopped?.takeIf { it.port != IosServer.NO_PORT }?.let { ownerOf(it.port) }
+      throw when {
+        chosen.size > 1 -> CliFailure(
+          ExitCode.USAGE,
+          "Several HotSwan apps run on $sim: ${chosen.joinToString { "${it.bundleId} (port ${it.port})" }}.",
+          "Pick one with --bundle-id <id>.",
+        )
+        stopped != null && stopped.port == IosServer.NO_PORT -> CliFailure(
+          ExitCode.NOT_READY,
+          "${stopped.bundleId} on $sim has no HotSwan server: every port ${Simctl.IOS_PORTS.first}..${Simctl.IOS_PORTS.last} was taken when it started.",
+          "Quit what holds them (`lsof -nP -iTCP:${Simctl.IOS_PORTS.first}-${Simctl.IOS_PORTS.last} -sTCP:LISTEN` lists it), then relaunch " +
+            "${stopped.bundleId} (from Xcode, or `xcrun simctl launch $udid ${stopped.bundleId}`).",
+        )
+        stopped != null && holder != null -> CliFailure(
+          ExitCode.NOT_READY,
+          "${stopped.bundleId} on $sim is not running: its HotSwan port ${stopped.port} now belongs to ${holder.describe(udid)}.",
+          launch(stopped.bundleId),
+        )
+        stopped != null -> CliFailure(
+          ExitCode.NOT_READY,
+          "${stopped.bundleId} on $sim is not running: its HotSwan port ${stopped.port} does not answer.",
+          launch(stopped.bundleId),
+        )
+        wanted != null -> CliFailure(
+          ExitCode.NOT_READY,
+          "$wanted on $sim has not started HotSwan's server (no Documents/hotswan_v2_port in its data container).",
+          "Run it from Xcode with the HotSwan Gradle plugin applied to its Kotlin module; `hotswan doctor` checks the setup.",
+        )
+        else -> CliFailure(
+          ExitCode.NOT_READY,
+          "No app on $sim has started HotSwan's server.",
+          "Run your app from Xcode with the HotSwan Gradle plugin applied to its Kotlin module, then try again.",
+        )
+      }
+    }
 
     fun resourceText(path: String): String =
       Session::class.java.classLoader.getResourceAsStream(path)?.use { it.readBytes().toString(Charsets.UTF_8) }

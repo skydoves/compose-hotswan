@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### New
+
+- **The CLI drives an app on the iOS simulator.** With `--target ios` (and `--udid` when several are booted),
+  `hotswan reload` compares the screen before and after the reload as it does on Android, and `status`, `ui tree`,
+  `ui find`, `ui wait`, `ui tap` and `journey` work there too. The CLI finds the app from the port its HotSwan runtime
+  published, and asks `lsof` which process serves that port, so no bundle id has to be named and an app on
+  another simulator is not taken for it. A reload that ends the app's process reports `APP_CRASHED`. The
+  iOS runtime publishes taps only, so a tap at a point, `ui scroll`, `ui type`, `ui long-tap` and `ui press` answer
+  with the reason. In `hotswan mcp`, the ui, journey and status tools take `target`, `udid` and `bundleId` per
+  call. `hotswan status --target desktop` reports a running Compose Desktop app.
+
 ### Fixed
 
 - **A class with an `isX` and an `x` property no longer fails the build.** Two properties whose accessor names
@@ -25,14 +36,17 @@
   which process it waits for (`timing.lockWaitMs` in `--json`). Android Studio's own reloads are not part of this yet.
 - **`hotswan logs --follow` no longer streams every app's log when your app is not running.** It now answers as
   `hotswan logs` does: the app is not running, and `hotswan run` starts it.
-- **A reload on Compose Desktop or the iOS simulator says that the screen was not compared.** `--json` carries
-  `screen.notChecked` with the reason (also for `--no-verify` and a locked device), and `screen.changed` stays null,
-  so a skipped check no longer reads as a passed one.
+- **A reload on Compose Desktop says that the screen was not compared.** `--json` carries `screen.notChecked` with
+  the reason (also for `--no-verify`, a locked device and an iOS app the CLI could not find), and `screen.changed`
+  stays null, so a skipped check no longer reads as a passed one.
+- **`hotswan doctor` no longer fails without adb when a desktop app or an app on a booted simulator can be reloaded.** It also
+  names the HotSwan app running on each booted simulator.
 - **`hotswan mcp` works with several booted simulators.** The server takes `--udid`, `--bundle-id` and `--ios-entry`
   next to `--target`, and tool calls take a simulator, a target, a module and a variant (reload), a module, variant
   and activity (run), `since` and `lines` (logs), and `shot` (ui actions, with the image in the answer).
 - **`hotswan ui scroll` exits 6 when nothing moved**, as the help and the agent skill say (it exited 1). A scroll that
-  could not be sent, or a screen that could not be read after it, still exits 1, with the reason.
+  could not be sent, or a screen that could not be read after it, still exits 1, with the reason (2 on the iOS
+  simulator, where no scroll can be sent).
 - **`hotswan ui wait` says when the screen could not be read**, for example after a crash, instead of a timeout, and
   a timeout names `hotswan ui tree`.
 - **A `--shot` that fails says why** (`screenshotError` in `--json`) instead of leaving the screenshot out silently.

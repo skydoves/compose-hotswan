@@ -211,17 +211,76 @@ internal class DevicesCommand(private val s: Session) {
 
 internal class StatusCommand(private val s: Session) {
   fun run(): Int {
-    s.args.requireKnown("status", setOf("app"))
+    s.args.requireKnown("status", setOf("app") + UiCommand.TARGET_OPTIONS)
+    val target = s.target()
+    return if (target == Target.ANDROID) android() else other(target)
+  }
+
+  /** A desktop app or an iOS simulator app: the same answer Android gets, from that target's own lookup. */
+  private fun other(target: Target): Int {
+    val out = s.out
+    val found = runCatching { s.drivenApp() }
+    val failure = found.exceptionOrNull()?.let { it as? CliFailure ?: throw it }
+    val app = found.getOrNull()
+    val code = failure?.code ?: ExitCode.OK
+    val stats = app?.socket?.stats()?.let { (it as? FrameReply.Data)?.text }
+    val last = lastReload()
+    if (out.json) {
+      out.emit("status", app != null, code) {
+        put("target", target.name.lowercase())
+        failure?.let { f ->
+          put("message", f.message.orEmpty())
+          f.remedy?.let { put("remedy", it) }
+        }
+        app?.let { a ->
+          put("app", a.id)
+          put("where", a.where)
+          a.hotswanVersion?.let { put("appHotswanVersion", it) }
+          if (a is DrivenApp.Ios) {
+            put("udid", a.udid)
+            put("port", a.server.port)
+          }
+        }
+        stats?.let { put("stats", runCatching { Json.parseToJsonElement(it) }.getOrDefault(JsonPrimitive(it))) }
+        last?.let { put("lastReload", it) }
+      }
+    } else {
+      out.line("target  ${target.name.lowercase()}${app?.let { "  ${it.where}" }.orEmpty()}")
+      out.line(
+        "app     " + (
+          app?.let { a ->
+            listOfNotNull(a.id, a.hotswanVersion?.let { "HotSwan $it" }, (a as? DrivenApp.Ios)?.let { "port ${it.server.port}" }).joinToString("  ")
+          } ?: out.dim(failure?.message ?: "no running HotSwan app")
+          ),
+      )
+      failure?.remedy?.let { out.line("        " + out.dim("→ $it")) }
+      last?.let { printLast(it) }
+    }
+    return code
+  }
+
+  private fun lastReload(): kotlinx.serialization.json.JsonObject? =
+    s.workspace?.findRun(null)?.let { File(it, "result.json") }?.takeIf { it.isFile }?.let {
+      runCatching { Json.parseToJsonElement(it.readText()).jsonObject }.getOrNull()
+    }
+
+  private fun printLast(o: kotlinx.serialization.json.JsonObject) {
+    val outcome = o["outcome"]?.jsonPrimitive?.contentOrNull
+    val run = o["run"]?.jsonPrimitive?.contentOrNull
+    val elapsed = o["elapsedMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+    s.out.line("last    $outcome${elapsed?.let { " in ${formatMs(it)}" } ?: ""}  ${s.out.dim(run.orEmpty())}")
+  }
+
+  private fun android(): Int {
     val out = s.out
     val adb = s.adbOrNull()
     val device = runCatching { s.device() }.getOrNull()
     val app = device?.let { d -> runCatching { s.androidApp(d.serial) }.getOrNull() }
-    val last = s.workspace?.findRun(null)?.let { File(it, "result.json") }?.takeIf { it.isFile }?.let {
-      runCatching { Json.parseToJsonElement(it.readText()).jsonObject }.getOrNull()
-    }
+    val last = lastReload()
     val stats = app?.socket?.stats()?.let { (it as? FrameReply.Data)?.text }
     if (out.json) {
       out.emit("status", app != null, if (app != null) ExitCode.OK else ExitCode.NOT_READY) {
+        put("target", "android")
         if (app == null) {
           put("message", if (device == null) "No Android device is online." else "No running HotSwan app on ${device.serial}.")
           put("remedy", if (device == null) "Start an emulator or connect a device." else "Start it with `hotswan run`.")
@@ -238,12 +297,7 @@ internal class StatusCommand(private val s: Session) {
     } else {
       out.line("device  ${device?.let { "${it.serial} ${it.model}" } ?: out.dim(if (adb == null) "adb not found" else "none online")}")
       out.line("app     ${app?.let { "${it.packageName}  HotSwan ${it.heartbeat.hotswanVersion}  port ${it.devicePort}" } ?: out.dim("no running HotSwan app")}")
-      last?.let { o ->
-        val outcome = o["outcome"]?.jsonPrimitive?.contentOrNull
-        val run = o["run"]?.jsonPrimitive?.contentOrNull
-        val elapsed = o["elapsedMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-        out.line("last    $outcome${elapsed?.let { " in ${formatMs(it)}" } ?: ""}  ${out.dim(run.orEmpty())}")
-      }
+      last?.let { printLast(it) }
     }
     return if (app != null) ExitCode.OK else ExitCode.NOT_READY
   }
@@ -419,8 +473,8 @@ internal class RunCommand(private val s: Session) {
       val name = args.value("journey")!!
       val journeys = Journeys(ws)
       out.progress("Walking journey $name (${steps.size} step${if (steps.size == 1) "" else "s"})…")
-      val replay = Replayer(InProcess(File(System.getProperty("user.dir")), JourneyCommand.commonArgs(s, root)), out).replay(steps)
-      journeys.replaceTrail(app.heartbeat.sessionId, app.packageName, steps.take(replay.done))
+      val replay = Replayer(InProcess(File(System.getProperty("user.dir")), JourneyCommand.commonArgs(s, root) + ANDROID_TARGET), out).replay(steps)
+      journeys.replaceTrail(app.heartbeat.sessionId, Journeys.androidSlot(device.serial, app.packageName), steps.take(replay.done))
       Triple(name, replay, steps.size)
     }
     val elapsed = System.currentTimeMillis() - started

@@ -26,9 +26,9 @@ import java.io.File
  * the moment the one before it failed. Every failure names its remedy.
  */
 internal class DoctorCommand(private val s: Session) {
-  private enum class Status { OK, WARN, FAIL, SKIP }
+  internal enum class Status { OK, WARN, FAIL, SKIP }
 
-  private class Check(val name: String, val status: Status, val detail: String, val remedy: String? = null)
+  internal class Check(val name: String, val status: Status, val detail: String, val remedy: String? = null)
 
   fun run(): Int {
     s.args.requireKnown("doctor", setOf("app", "refresh"))
@@ -58,7 +58,16 @@ internal class DoctorCommand(private val s: Session) {
     )
 
     val adb = s.adbOrNull()
-    add(if (adb != null) Check("adb", Status.OK, adb.path) else Check("adb", Status.FAIL, "not found", "Install Android SDK platform-tools or export ANDROID_HOME."))
+    // Without adb the machine can still hot reload a desktop app or an iOS simulator app; only a machine with
+    // neither has nothing to reload, so only then is a missing adb a failure. A booted simulator alone is not one.
+    val desktopUp = AppSocket(Protocol.DEFAULT_DESKTOP_PORT).heartbeat() != null
+    val simulators = Simctl.bootedSimulators()
+    // One lsof read serves every simulator: they share the host's ports.
+    val ownerOf = if (simulators.isEmpty()) null else Simctl.portOwnerLookup().ownerOf
+    val iosServers = simulators.associateWith { sim -> Simctl.hotswanServers(sim.udid) }
+    val iosLive = iosServers.mapValues { (sim, servers) -> Session.liveIosServers(sim.udid, servers, ownerOf!!) }
+    val iosAppUp = iosLive.values.any { it.isNotEmpty() }
+    add(adbCheck(adb?.path, desktopUp, iosAppUp, simulatorBooted = simulators.isNotEmpty()))
 
     val device = if (adb != null) {
       runCatching { s.device() }.fold(
@@ -74,7 +83,14 @@ internal class DoctorCommand(private val s: Session) {
           d
         },
         onFailure = { e ->
-          add(Check("Device", Status.FAIL, e.message.orEmpty(), (e as? CliFailure)?.remedy))
+          val remedy = (e as? CliFailure)?.remedy
+          // A booted simulator says the user may be after iOS: name its step first, as the adb row does.
+          val forIos = if (simulators.isNotEmpty() && !iosAppUp) {
+            "For iOS, launch your app on the simulator (see the iOS app row). For Android: ${remedy ?: "connect a device or start an emulator."}"
+          } else {
+            remedy
+          }
+          add(Check("Device", if (otherTarget(desktopUp, iosAppUp)) Status.SKIP else Status.FAIL, e.message.orEmpty(), forIos))
           null
         },
       )
@@ -170,8 +186,27 @@ internal class DoctorCommand(private val s: Session) {
         ),
       )
     }
-    if (AppSocket(Protocol.DEFAULT_DESKTOP_PORT).heartbeat() != null) add(Check("Desktop app", Status.OK, "answering on 127.0.0.1:${Protocol.DEFAULT_DESKTOP_PORT}"))
-    Simctl.bootedSimulators().forEach { add(Check("iOS simulator", Status.OK, "${it.name} ${it.udid} booted")) }
+    if (desktopUp) add(Check("Desktop app", Status.OK, "answering on 127.0.0.1:${Protocol.DEFAULT_DESKTOP_PORT}"))
+    simulators.forEach { sim ->
+      add(Check("iOS simulator", Status.OK, "${sim.name} ${sim.udid} booted"))
+      val servers = iosServers.getValue(sim)
+      val live = iosLive.getValue(sim)
+      add(
+        when {
+          live.isNotEmpty() -> Check("iOS app", Status.OK, live.joinToString { "${it.bundleId} answering on port ${it.port}" })
+          servers.isEmpty() -> Check(
+            "iOS app",
+            Status.SKIP,
+            "no app on ${sim.name} has started HotSwan's server",
+            "Run your app from Xcode with the HotSwan Gradle plugin applied to its Kotlin module.",
+          )
+          // The same answer `ui` and `reload` give: why the app the port files name does not serve.
+          else -> runCatching { Session.pickIosServer(sim.udid, sim.name, null, servers, ownerOf!!) }.exceptionOrNull().let { e ->
+            Check("iOS app", Status.WARN, e?.message ?: "no app on ${sim.name} serves its HotSwan port", (e as? CliFailure)?.remedy)
+          }
+        },
+      )
+    }
 
     val failed = checks.count { it.status == Status.FAIL }
     val warned = checks.count { it.status == Status.WARN }
@@ -214,5 +249,31 @@ internal class DoctorCommand(private val s: Session) {
     }
     out.line("$mark ${c.name.padEnd(15)} ${c.detail}")
     c.remedy?.let { out.line("  ${" ".repeat(15)} ${out.dim("→ $it")}") }
+  }
+
+  companion object {
+    /** A desktop app, or a HotSwan app on a booted simulator: something to reload without an Android device. */
+    fun otherTarget(desktopUp: Boolean, iosAppUp: Boolean): Boolean = desktopUp || iosAppUp
+
+    /**
+     * The adb row. Without adb the machine can still hot reload a desktop app or an iOS simulator app, so a
+     * missing adb only fails `doctor` (exit 3) when there is neither.
+     */
+    fun adbCheck(adbPath: String?, desktopUp: Boolean, iosAppUp: Boolean, simulatorBooted: Boolean = false): Check = when {
+      adbPath != null -> Check("adb", Status.OK, adbPath)
+      otherTarget(desktopUp, iosAppUp) -> Check(
+        "adb",
+        Status.SKIP,
+        "not found; not needed for ${if (desktopUp) "the desktop app" else "the iOS simulator app"}",
+        "For Android, install Android SDK platform-tools or export ANDROID_HOME.",
+      )
+      simulatorBooted -> Check(
+        "adb",
+        Status.FAIL,
+        "not found, and no HotSwan app runs on the booted simulator",
+        "For iOS, launch your app on the simulator (see the iOS app row); for Android, install Android SDK platform-tools or export ANDROID_HOME.",
+      )
+      else -> Check("adb", Status.FAIL, "not found", "Install Android SDK platform-tools or export ANDROID_HOME.")
+    }
   }
 }

@@ -61,33 +61,34 @@ internal data class Step(val argv: List<String>) {
 }
 
 /**
- * The trail of UI steps taken in the current app process, and saved journeys built from it.
+ * The trail of UI steps taken in each app process, and saved journeys built from it.
  *
- * Every successful `hotswan ui` action appends to `.hotswan/cli/trail.json`, tagged with the app's session
- * id. A different session (the app restarted) starts a new trail, because a restarted app opens on its first
- * screen again: the trail is exactly the path from launch to where the user is now.
+ * Every successful `hotswan ui` action appends to `.hotswan/cli/trail.json`, under the app's session id. A new
+ * session (the app restarted) starts a new trail, because a restarted app opens on its first screen again: a trail
+ * is exactly the path from launch to where the user is now. Trails are kept per slot (one app on one device), so
+ * driving the iOS app does not erase the path the Android app's `reload --restart` walks back.
  */
 internal class Journeys(private val ws: Workspace) {
   private val trailFile = File(ws.cliDir, "trail.json")
   private val dir = File(ws.dir, "journeys")
 
+  private class Trail(val session: String, val slot: String, val steps: List<Step>)
+
   /**
    * Appends [step] to the session's trail. Detours stay in it: whether a `back` undid the tap before it (or
    * a tap only toggled something) cannot be told from here, and replaying a detour is slower but correct.
    */
-  fun record(session: String, app: String, step: Step) = ws.locked {
-    val current = readTrail()
-    val steps = if (current != null && current.first == session && current.second == app) current.third + step else listOf(step)
-    writeTrail(session, app, steps)
+  fun record(session: String, slot: String, step: Step) = ws.locked {
+    // By session alone: a session id names one process, and a trail the released CLI wrote under its `app` key
+    // is then carried into the slot instead of starting over.
+    val current = readTrails().firstOrNull { it.session == session }
+    writeTrail(session, slot, current?.steps.orEmpty() + step)
   }
 
   /** The trail of [session], or nothing when the app has restarted since it was recorded. */
-  fun trail(session: String? = null): List<Step> {
-    val t = readTrail() ?: return emptyList()
-    return if (session == null || t.first == session) t.third else emptyList()
-  }
+  fun trail(session: String): List<Step> = readTrails().firstOrNull { it.session == session }?.steps.orEmpty()
 
-  fun replaceTrail(session: String, app: String, steps: List<Step>) = ws.locked { writeTrail(session, app, steps) }
+  fun replaceTrail(session: String, slot: String, steps: List<Step>) = ws.locked { writeTrail(session, slot, steps) }
 
   fun save(name: String, steps: List<Step>): File {
     require(name.matches(Regex("[A-Za-z0-9._-]+"))) { "journey names use letters, digits, '.', '_' and '-'" }
@@ -101,22 +102,40 @@ internal class Journeys(private val ws: Workspace) {
 
   fun names(): List<String> = dir.listFiles { f -> f.extension == "json" }?.map { it.nameWithoutExtension }?.sorted().orEmpty()
 
-  private fun readTrail(): Triple<String, String, List<Step>>? = runCatching {
+  /** Newest first. A file from before trails were kept per slot holds one, at its top level, keyed by `app`. */
+  private fun readTrails(): List<Trail> = runCatching {
     val o = Json.parseToJsonElement(trailFile.readText()).jsonObject
-    Triple(o.str("session").orEmpty(), o.str("app").orEmpty(), decode(o["steps"].toString()))
-  }.getOrNull()
+    fun trailOf(t: JsonObject) = Trail(t.str("session").orEmpty(), t.str("slot") ?: t.str("app").orEmpty(), decode(t["steps"].toString()))
+    (o["trails"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::trailOf) } ?: listOf(trailOf(o))
+  }.getOrDefault(emptyList())
 
-  private fun writeTrail(session: String, app: String, steps: List<Step>) {
+  private fun writeTrail(session: String, slot: String, steps: List<Step>) {
     ws.ensure()
+    // The slot's older session is a process that has since restarted, so its trail leads nowhere.
+    val trails = listOf(Trail(session, slot, steps)) + readTrails().filterNot { it.slot == slot || it.session == session }
     val doc = buildJsonObject {
-      put("session", session)
-      put("app", app)
-      put("steps", Json.parseToJsonElement(encode(steps)))
+      put(
+        "trails",
+        JsonArray(
+          trails.take(KEPT_SLOTS).map { t ->
+            buildJsonObject {
+              put("session", t.session)
+              put("slot", t.slot)
+              put("steps", Json.parseToJsonElement(encode(t.steps)))
+            }
+          },
+        ),
+      )
     }
     ws.writeAtomically(trailFile, doc.toString())
   }
 
   companion object {
+    /** Devices and apps driven from one project; the least recently driven beyond these is forgotten. */
+    const val KEPT_SLOTS: Int = 8
+
+    fun androidSlot(serial: String, packageName: String): String = "android:$serial:$packageName"
+
     fun encode(steps: List<Step>): String =
       JsonArray(steps.map { s -> JsonArray(s.argv.map { JsonPrimitive(it) }) }).toString()
 
@@ -130,7 +149,19 @@ internal class Journeys(private val ws: Workspace) {
      * only when it names one node; else the node's centre, which survives nothing but is better than nothing.
      */
     fun stableSelector(tree: UiTree, node: UiNode): String {
-      fun unique(sel: Selector) = Matcher.find(tree, sel).nodes.size == 1
+      // Unique the way a replayed tap judges it: every match acts on this node. The iOS accessibility mirror gives a
+      // button its children's label as well, so "Accept" matches the button and its label, and a node count of one
+      // recorded every button tap there as a point, which the simulator cannot replay. A lone match that clicks
+      // nothing is unique too: a label inside a node nothing clicks (a scrolled list) leads to that node. A lone
+      // match that clicks something else (an "Edit" button inside the tapped row) is not: replayed, it taps Edit.
+      fun clickTarget(n: UiNode) = tree.actionTarget(n, "OnClick")?.id
+      val own = clickTarget(node) ?: node.id
+      fun unique(sel: Selector): Boolean {
+        val matches = Matcher.find(tree, sel).nodes
+        val lone = matches.singleOrNull()
+        if (lone != null && clickTarget(lone).let { it == null || it == own }) return true
+        return matches.isNotEmpty() && matches.all { (clickTarget(it) ?: it.id) == own }
+      }
       if (node.testTag.isNotEmpty() && unique(Selector(Selector.Field.TAG, node.testTag))) return "tag=${node.testTag}"
       if (node.text.isNotEmpty() && unique(Selector(Selector.Field.TEXT, node.text))) return "text=${node.text}"
       if (node.contentDescription.isNotEmpty() && unique(Selector(Selector.Field.DESC, node.contentDescription))) {
@@ -220,7 +251,7 @@ internal class Replayer(private val cli: InProcess, private val out: Out) {
 internal class JourneyCommand(private val s: Session) {
   fun run(): Int {
     val args = s.args
-    args.requireKnown("journey", setOf("app", "timeout"))
+    args.requireKnown("journey", setOf("app", "timeout") + UiCommand.TARGET_OPTIONS)
     val ws = s.requireWorkspace()
     val journeys = Journeys(ws)
     val sub = args.positional(0) ?: "show"
@@ -262,9 +293,8 @@ internal class JourneyCommand(private val s: Session) {
         runJourney(s, n, steps, args.durationMs("timeout") ?: 10_000)
       }
       "clear" -> {
-        val device = s.device()
-        val app = s.androidApp(device.serial)
-        journeys.replaceTrail(app.heartbeat.sessionId, app.packageName, emptyList())
+        val app = s.drivenApp()
+        journeys.replaceTrail(app.sessionId, app.trailSlot, emptyList())
         out.emit("journey clear", true, ExitCode.OK)
         out.line("${out.okMark} cleared the trail of this app session")
         ExitCode.OK
@@ -273,11 +303,7 @@ internal class JourneyCommand(private val s: Session) {
     }
   }
 
-  private fun currentTrail(journeys: Journeys): List<Step> {
-    val device = s.device()
-    val app = s.androidApp(device.serial)
-    return journeys.trail(app.heartbeat.sessionId)
-  }
+  private fun currentTrail(journeys: Journeys): List<Step> = journeys.trail(s.drivenApp().sessionId)
 
   private fun notFound(name: String, journeys: Journeys) = CliFailure(
     ExitCode.NOT_FOUND,
@@ -291,10 +317,23 @@ internal class JourneyCommand(private val s: Session) {
       val out = s.out
       val started = System.currentTimeMillis()
       val root = s.requireRoot()
-      val replay = Replayer(InProcess(File(System.getProperty("user.dir")), commonArgs(s, root)), out).replay(steps, waitMs)
-      val device = s.device()
-      val app = s.androidApp(device.serial)
-      Journeys(s.requireWorkspace()).replaceTrail(app.heartbeat.sessionId, app.packageName, steps.take(replay.done))
+      // Resolved once: every step then names the same app, and no target is guessed again per step (a device that
+      // drops offline mid-journey would otherwise send the next step to a desktop app or a simulator).
+      val app = s.drivenApp()
+      // Every step would wait out its retries on the same answer: say it once, now.
+      if (app is DrivenApp.Desktop) {
+        val tree = Capture.semantics(app.socket).tree
+        if (tree?.available != true) {
+          throw CliFailure(
+            ExitCode.NOT_READY,
+            "The desktop app does not publish its screen to HotSwan${tree?.reason?.let { ": $it" }.orEmpty()}, so no journey can walk it.",
+            UiCommand.DESKTOP_UI_REMEDY,
+          )
+        }
+      }
+      val stepArgs = commonArgs(s, root) + app.targetArgs()
+      val replay = Replayer(InProcess(File(System.getProperty("user.dir")), stepArgs), out).replay(steps, waitMs)
+      Journeys(s.requireWorkspace()).replaceTrail(app.sessionId, app.trailSlot, steps.take(replay.done))
       val elapsed = System.currentTimeMillis() - started
       if (!replay.ok) {
         throw CliFailure(

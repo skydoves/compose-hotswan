@@ -664,7 +664,7 @@ internal class ReloadCommand(private val s: Session) {
       cwd(),
       JourneyCommand.commonArgs(s, root, module = appModule?.path, variant = appModule?.let { variantFor(ws, it, t.app.packageName) }),
     )
-    val cli = InProcess(cwd(), JourneyCommand.commonArgs(s, root))
+    val cli = InProcess(cwd(), JourneyCommand.commonArgs(s, root) + ANDROID_TARGET)
     val run = ws.newRun("restart")
     val relaunch = builder.run(listOf("run"))
     if (relaunch.code != ExitCode.OK) {
@@ -682,7 +682,7 @@ internal class ReloadCommand(private val s: Session) {
     } else {
       null
     }
-    Journeys(ws).replaceTrail(app.heartbeat.sessionId, app.packageName, trail.take(replay?.done ?: 0))
+    Journeys(ws).replaceTrail(app.heartbeat.sessionId, Journeys.androidSlot(serial, app.packageName), trail.take(replay?.done ?: 0))
     // The last step starts a transition (and the screen may still be loading its data): compare only once the
     // screen looks like the one before and has stopped moving.
     // With no recorded path the app should come back on its start screen, which is the screen before when the
@@ -843,6 +843,56 @@ internal class ReloadCommand(private val s: Session) {
     }
     val run = ws.newRun("reload")
     val t0 = System.currentTimeMillis()
+    val pool = Executors.newFixedThreadPool(3) { r -> Thread(r, "hotswan-capture").apply { isDaemon = true } }
+    try {
+      return reloadIosCapturing(root, ws, model, changes, advance, udid, props, run, t0, verify = !args.has("no-verify"), pool)
+    } finally {
+      pool.shutdownNow()
+    }
+  }
+
+  @Suppress("LongParameterList")
+  private fun reloadIosCapturing(
+    root: File,
+    ws: Workspace,
+    model: ProjectModel,
+    changes: ChangeSet,
+    advance: Baseline?,
+    udid: String,
+    props: List<String>,
+    run: File,
+    t0: Long,
+    verify: Boolean,
+    pool: java.util.concurrent.ExecutorService,
+  ): Int {
+    // As on Android: shot while Gradle compiles, and only the shots that provably predate the push are compared.
+    // The shots need only the simulator, so they start now; finding the app (lsof, a plist read) runs beside them
+    // instead of spending the window before the push on it.
+    val reloadTaskStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+    val beforeShots: Future<List<Shot>>? = if (verify) {
+      pool.submit(
+        Callable {
+          val shots = ArrayList<Shot>()
+          for (i in 0 until ScreenVerifier.BEFORE_SHOTS) {
+            if (i > 0 && (reloadTaskStarted.get() || System.currentTimeMillis() - t0 > BEFORE_WINDOW_MS)) break
+            shots += Capture.ios(udid, File(ws.dir, ".capture-${System.nanoTime()}.png"))
+            if (shots.last().image == null) break
+          }
+          shots
+        },
+      )
+    } else {
+      null
+    }
+    // The app on this simulator, for the screen check and the crash check only: the reload task finds the app
+    // itself, so a reload without it still runs, and the check says why it was not made. Looked up with
+    // --no-verify too: it runs beside the build, and a crash must not read as APPLIED there either.
+    val appLookup: Future<Result<DrivenApp.Ios>> = pool.submit(Callable { runCatching { s.iosApp() } })
+    val beforeTree: Future<TreeShot>? = if (verify) {
+      pool.submit(Callable { appLookup.get().getOrNull()?.let { Capture.semantics(it.socket) } ?: TreeShot(null, 0, "the app was not found") })
+    } else {
+      null
+    }
     val fastTasks = ArrayList<String>()
     for (module in changes.modules) {
       val (fast, full) = TaskPicker.ios(module)
@@ -861,7 +911,15 @@ internal class ReloadCommand(private val s: Session) {
     }
     val first = fastTasks.ifEmpty { fullTasks }
     var ran = first
-    var gradle = runGradle(root, run, first, s.gradleEnv(), changes, extraArgs = props + if (fastTasks.isEmpty()) baseNameArg(first, first) else emptyList())
+    var gradle = runGradle(
+      root,
+      run,
+      first,
+      s.gradleEnv(),
+      changes,
+      extraArgs = props + if (fastTasks.isEmpty()) baseNameArg(first, first) else emptyList(),
+      onReloadTaskStart = { reloadTaskStarted.set(true) },
+    )
     var receipt = Receipt.readFresh(root, t0, first)
     // The fast leg refuses shapes it cannot express in place and leaves them to the full (relink) leg, which is
     // only registered when a base name is passed.
@@ -881,13 +939,43 @@ internal class ReloadCommand(private val s: Session) {
       receipt = Receipt.readFresh(root, t1, fullTasks)
     }
     receipt?.let { copyReceipt(root, run) }
-    val verdict = ReloadVerdict.of(receipt, gradle)
+    var verdict = ReloadVerdict.of(receipt, gradle)
+    val found = runCatching { appLookup.get(30, TimeUnit.SECONDS) }.getOrElse { Result.failure(it) }
+    val app = found.getOrNull()
+    val appProblem = found.exceptionOrNull()?.let { e -> "the app was not found (${e.message ?: e.javaClass.simpleName})" }
+    var screen: ScreenCheck? = null
+    if (verify && app != null && verdict.outcome in SCREEN_CHECKED_OUTCOMES) {
+      val shots = runCatching { beforeShots!!.get(60, TimeUnit.SECONDS) }.getOrElse { emptyList() }
+      val treeBefore = runCatching { beforeTree!!.get(30, TimeUnit.SECONDS) }.getOrElse { TreeShot(null, 0, "the before semantics read timed out") }
+      screen = ScreenVerifier(out).verify(
+        run = run,
+        beforeShots = shots,
+        treeBefore = treeBefore,
+        statusBarPx = shots.firstNotNullOfOrNull { it.image }?.let { iosStatusBarPx(it.width, it.height) } ?: 0,
+        pushStartedAtMs = pushStartedAt(receipt, gradle, ran),
+        maxWidth = args.int("max-width") ?: 720,
+        captureAfter = { app.screenshot() },
+        // Not `app.socket`: a warm restart moves the server to another port (see Session.iosServerNow).
+        treeAfter = {
+          runCatching { s.iosServerNow(app) }.fold(
+            onSuccess = { Capture.semantics(AppSocket(it.port)) },
+            onFailure = { e -> TreeShot(null, System.currentTimeMillis(), "the app was not found after the reload (${e.message ?: e.javaClass.simpleName})") },
+          )
+        },
+      )
+    }
+    // Read after the screen check, which waits for the screen to settle: a crash in the swap comes a moment after
+    // the push, and the screen compared then is the home screen's, which reads as a change.
+    iosCrashVerdict(verdict, udid, app?.id, app?.server?.pid, Simctl::alive)?.let { crashed ->
+      verdict = crashed
+      screen = null
+    }
     // Modules without an iOS target hold nothing this target can reload, so they do not keep the baseline back.
     if (verdict.outcome.ok) save(ws, advance)
     return print(
       verdict.outcome, verdict.message, verdict.remedy, receipt, ran, changes, verdict.errors, System.currentTimeMillis() - t0, gradle,
-      null, null, run, Target.IOS, null,
-      screenNotChecked = if (args.has("no-verify")) "--no-verify" else IOS_NOT_CHECKED,
+      screen, null, run, Target.IOS, null,
+      screenNotChecked = if (args.has("no-verify")) "--no-verify" else appProblem,
     )
   }
 
@@ -1167,7 +1255,40 @@ internal class ReloadCommand(private val s: Session) {
     val SCREEN_CHECKED_OUTCOMES: Set<ReloadOutcome> = setOf(ReloadOutcome.APPLIED, ReloadOutcome.PARTIAL, ReloadOutcome.NOT_RENDERED)
 
     const val DESKTOP_NOT_CHECKED: String = "the CLI does not capture a Compose Desktop window; look at the app"
-    const val IOS_NOT_CHECKED: String = "the CLI does not compare the iOS simulator's screen yet; `hotswan screenshot --target ios` shows it"
+
+    /**
+     * The status bar band of an iOS simulator screenshot, whose clock may tick during a reload. The simulator does
+     * not report its safe area to the CLI, so the shape tells the device: an iPad (no iPhone is squarer than 16:10)
+     * shows a 24 pt bar at 2x in either orientation (measured: ink in rows 21-41 of an iPad Pro 11"); an iPhone
+     * hides it in landscape; in portrait a Face ID iPhone's is at most 54 pt of 402 (Dynamic Island) and a home
+     * button iPhone's 20 pt of 375. A band taller than the bar hides pixel-only changes at the top of the app, so
+     * it is the bar's own height, not the tallest one.
+     */
+    /**
+     * [verdict] turned into APP_CRASHED when the app's process [pid] no longer runs ([alive]), else null. Unknown
+     * (no pid: the app was not found, or `lsof` could not say) is never a crash.
+     */
+    fun iosCrashVerdict(verdict: ReloadResult, udid: String, bundleId: String?, pid: Int?, alive: (Int) -> Boolean): ReloadResult? {
+      if (pid == null || alive(pid)) return null
+      val was = verdict.message.takeIf { it.isNotBlank() }?.let { " (the reload itself reported: ${it.lines().first()})" }.orEmpty()
+      return ReloadResult(
+        ReloadOutcome.APP_CRASHED,
+        "the app process (pid $pid) ended during the reload$was",
+        "Its crash report is the newest ~/Library/Logs/DiagnosticReports/*.ips; relaunch it from Xcode, or `xcrun simctl launch $udid ${bundleId ?: "<bundle id>"}`.",
+        verdict.legs,
+        verdict.errors,
+      )
+    }
+
+    fun iosStatusBarPx(widthPx: Int, heightPx: Int): Int {
+      val ratio = maxOf(widthPx, heightPx).toDouble() / minOf(widthPx, heightPx).coerceAtLeast(1)
+      return when {
+        ratio < 1.6 -> 48
+        widthPx > heightPx -> 0
+        ratio >= 2.0 -> (widthPx * 54 / 402.0).toInt()
+        else -> (widthPx * 20 / 375.0).toInt()
+      }
+    }
   }
 }
 

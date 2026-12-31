@@ -51,27 +51,38 @@ internal class UiCommand(private val s: Session) {
   }
 
   /** [screen] is the window extent from the latest dump; it follows rotation and folding, so it is never cached. */
-  private class Context(val adb: Adb, val serial: String, val app: AndroidApp) {
+  private class Context(val app: DrivenApp) {
     var screen: Pair<Int, Int>? = null
   }
 
   private fun context(): Context {
-    val adb = s.requireAdb()
-    val device = s.device()
-    val app = s.androidApp(device.serial)
-    s.workspace?.let { ws ->
-      runCatching {
-        ws.setConfig("app", app.packageName)
-        ws.setState(mapOf("device" to device.serial))
+    val app = s.drivenApp()
+    if (app is DrivenApp.Android) {
+      s.workspace?.let { ws ->
+        runCatching {
+          ws.setConfig("app", app.id)
+          ws.setState(mapOf("device" to app.where))
+        }
       }
     }
-    return Context(adb, device.serial, app)
+    return Context(app)
+  }
+
+  /** Why a step that needs device input cannot run here, for the targets that take none ([DrivenApp.input]). */
+  private fun noInput(ctx: Context, what: String): String = when (ctx.app.target) {
+    Target.IOS -> "$what needs input the iOS simulator does not take from the CLI (`simctl` injects no taps, swipes or keys)"
+    else -> "$what needs input the CLI cannot send to a desktop window"
   }
 
   private fun dump(ctx: Context): UiTree {
     val shot = Capture.semantics(ctx.app.socket)
     val tree = shot.tree ?: throw CliFailure(ExitCode.FAILED, "Could not read the screen: ${shot.error}", if (shot.outdated) OUTDATED_REMEDY else READ_REMEDY)
     if (!tree.available) {
+      // The desktop runtime answers but reads no screen yet (2.4.3: "implemented for Android hosts only"), and
+      // no foreground or retry changes that.
+      if (ctx.app.target == Target.DESKTOP) {
+        throw CliFailure(ExitCode.NOT_READY, "The desktop app does not publish its screen to HotSwan: ${tree.reason}", DESKTOP_UI_REMEDY)
+      }
       throw CliFailure(ExitCode.NOT_READY, "The app has no readable screen: ${tree.reason}", "Bring the app to the foreground and retry.")
     }
     ctx.screen = tree.extent()
@@ -83,13 +94,13 @@ internal class UiCommand(private val s: Session) {
   // ── tree / find ────────────────────────────────────────────────────────────
 
   private fun tree(): Int {
-    args.requireKnown("ui tree", setOf("all", "app"))
+    args.requireKnown("ui tree", setOf("all", "app") + TARGET_OPTIONS)
     val ctx = context()
     val tree = dump(ctx)
     if (out.json) {
       val nodes = tree.nodes.filter { args.has("all") || it.meaningful }
       out.emit("ui tree", true, ExitCode.OK) {
-        put("app", ctx.app.packageName)
+        put("app", ctx.app.id)
         ctx.screen?.let { put("screen", JsonArray(listOf(it.first, it.second).map { v -> kotlinx.serialization.json.JsonPrimitive(v) })) }
         put("nodeCount", tree.nodes.size)
         put("nodes", JsonArray(nodes.map { it.toJson() }))
@@ -102,7 +113,7 @@ internal class UiCommand(private val s: Session) {
   }
 
   private fun find(rest: List<String>): Int {
-    args.requireKnown("ui find", setOf("app"))
+    args.requireKnown("ui find", setOf("app") + TARGET_OPTIONS)
     val selector = Selector.parse(rest.joinToString(" ").ifEmpty { throw UsageException("usage: hotswan ui find <selector>") })
     val ctx = context()
     val match = Matcher.find(dump(ctx), selector)
@@ -127,12 +138,13 @@ internal class UiCommand(private val s: Session) {
   // ── tap / long-tap ─────────────────────────────────────────────────────────
 
   private fun tap(rest: List<String>, long: Boolean): Int {
-    args.requireKnown(if (long) "ui long-tap" else "ui tap", setOf("index", "app", "shot", "max-width", "no-record"))
+    args.requireKnown(if (long) "ui long-tap" else "ui tap", setOf("index", "app", "shot", "max-width", "no-record") + TARGET_OPTIONS)
     val raw = rest.joinToString(" ").ifEmpty { throw UsageException("usage: hotswan ui tap <text | tag=… | desc=… | #id | @x,y>") }
     val ctx = context()
     val verb = if (long) "long-tap" else "tap"
     parsePoint(raw)?.let { (x, y) ->
-      val ok = if (long) ctx.adb.longPress(ctx.serial, x, y).ok else ctx.adb.tap(ctx.serial, x, y).ok
+      val input = ctx.app.input ?: throw CliFailure(ExitCode.USAGE, "A $verb at @$x,$y: ${noInput(ctx, "a point")}.", "Name the node instead: `hotswan ui $verb \"<text>\"` (see `hotswan ui tree`).")
+      val ok = input.tap(x, y, long)
       return finishAction(ctx, ok, verb, "($x,$y)", method = "adb", node = null, message = if (ok) null else "adb input failed", step = Step.of(verb, positionals = listOf("@$x,$y")))
     }
     val tree = dump(ctx)
@@ -143,10 +155,25 @@ internal class UiCommand(private val s: Session) {
       val reply = ctx.app.socket.action(target.id, if (long) "longClick" else "click")
       val (ok, error) = actionOutcome(reply)
       if (ok) return finishAction(ctx, true, verb, UiTree.describe(target), "semantics", target, null, step = Step.of(verb, positionals = listOf(Journeys.stableSelector(tree, target))))
+      if (ctx.app.input == null) {
+        return finishAction(ctx, false, verb, UiTree.describe(target), "semantics", target, "the app's $verb action failed: $error")
+      }
       out.debug("in-app $verb failed ($error); falling back to an adb tap")
     }
-    // No node on the path publishes the action (a raw pointerInput, for one): tap its centre instead.
-    val ok = if (long) ctx.adb.longPress(ctx.serial, node.centerX, node.centerY).ok else ctx.adb.tap(ctx.serial, node.centerX, node.centerY).ok
+    // No node on the path publishes the action (a raw pointerInput, for one): tap its centre instead. Where no tap
+    // can be sent that is final (the iOS runtime publishes no long-click at all), so a replay does not retry it.
+    val input = ctx.app.input
+      ?: return finishAction(
+        ctx,
+        false,
+        verb,
+        UiTree.describe(node),
+        "semantics",
+        node,
+        "no node on its path has a ${if (long) "long-click" else "click"} action, and ${noInput(ctx, "tapping it")}",
+        failCode = ExitCode.USAGE,
+      )
+    val ok = input.tap(node.centerX, node.centerY, long)
     return finishAction(ctx, ok, verb, UiTree.describe(node), "adb", node, if (ok) null else "adb input failed", step = Step.of(verb, positionals = listOf(Journeys.stableSelector(tree, node))))
   }
 
@@ -210,11 +237,11 @@ internal class UiCommand(private val s: Session) {
     failCode: Int = ExitCode.FAILED,
   ): Int {
     if (ok && step != null && !args.has("no-record")) {
-      s.workspace?.let { ws -> runCatching { Journeys(ws).record(ctx.app.heartbeat.sessionId, ctx.app.packageName, step) } }
+      s.workspace?.let { ws -> runCatching { Journeys(ws).record(ctx.app.sessionId, ctx.app.trailSlot, step) } }
     }
     val shot = if (ok && args.has("shot")) {
       Thread.sleep(SETTLE_MS)
-      saveShot(ctx.adb, ctx.serial)
+      saveShot(ctx.app.screenshot())
     } else {
       null
     }
@@ -237,8 +264,9 @@ internal class UiCommand(private val s: Session) {
   /** A `--shot` the user asked for: the file, or why there is none. Never silently nothing. */
   private class SavedShot(val file: File?, val error: String?)
 
-  private fun saveShot(adb: Adb, serial: String): SavedShot {
-    val shot = Capture.android(adb, serial)
+  /** [shot] is null for a target the CLI cannot capture ([DrivenApp.screenshot]). */
+  private fun saveShot(shot: Shot?): SavedShot {
+    shot ?: return SavedShot(null, "the CLI does not capture a Compose Desktop window")
     val image = shot.image ?: return SavedShot(null, "the screenshot failed: ${shot.error}")
     val file = ScreenshotCommand.defaultFile(s)
     ImageDiff.writePng(ImageDiff.scaled(image.toBufferedImage(), args.int("max-width") ?: 720), file)
@@ -253,7 +281,7 @@ internal class UiCommand(private val s: Session) {
   // ── type ───────────────────────────────────────────────────────────────────
 
   private fun type(rest: List<String>): Int {
-    args.requireKnown("ui type", setOf("index", "app", "shot", "max-width", "no-record"))
+    args.requireKnown("ui type", setOf("index", "app", "shot", "max-width", "no-record") + TARGET_OPTIONS)
     if (rest.isEmpty()) throw UsageException("usage: hotswan ui type [<field selector>] <text>")
     val ctx = context()
     val tree = dump(ctx)
@@ -261,6 +289,11 @@ internal class UiCommand(private val s: Session) {
       pick(tree, Selector.parse(rest.dropLast(1).joinToString(" ")), ctx.screen) to rest.last()
     } else {
       val fields = tree.nodes.filter { "SetText" in it.actions && visible(it, ctx.screen) }
+      // The iOS runtime (2.4.3) reads UIKit's accessibility mirror, which publishes taps only: no field there takes
+      // text, so "no text field" would send the user looking for one that is on screen.
+      if (fields.isEmpty() && ctx.app.input == null) {
+        throw CliFailure(ExitCode.USAGE, "No field on screen takes text from the app's runtime, and ${noInput(ctx, "typing")}.", NO_TYPE_REMEDY)
+      }
       val only = fields.singleOrNull() ?: throw CliFailure(
         ExitCode.NOT_FOUND,
         if (fields.isEmpty()) "No text field on screen." else "${fields.size} text fields on screen; name one: `hotswan ui type <field> <text>`.",
@@ -272,8 +305,20 @@ internal class UiCommand(private val s: Session) {
     if (target != null) {
       val (ok, error) = actionOutcome(ctx.app.socket.action(target.id, "setText", mapOf("text" to text)))
       if (ok) return finishAction(ctx, true, "type", "\"$text\" into ${UiTree.describe(target)}", "semantics", target, null, step = Step.of("type", positionals = listOf(Journeys.stableSelector(tree, target), text)))
+      if (ctx.app.input == null) return finishAction(ctx, false, "type", "\"$text\"", "semantics", target, "the field's setText action failed: $error")
       out.debug("in-app setText failed ($error); falling back to adb input")
     }
+    val input = ctx.app.input
+      ?: return finishAction(
+        ctx,
+        false,
+        "type",
+        "\"$text\"",
+        "semantics",
+        field,
+        "${UiTree.describe(field)} takes no text through the app, and ${noInput(ctx, "typing into it")}. $NO_TYPE_REMEDY",
+        failCode = ExitCode.USAGE,
+      )
     // `adb shell input text` only types ASCII; anything else needs the in-app path that just failed.
     if (text.any { it.code !in 0x20..0x7E }) {
       throw CliFailure(
@@ -282,16 +327,16 @@ internal class UiCommand(private val s: Session) {
         "Type ASCII text, or tap the field and use the device keyboard.",
       )
     }
-    ctx.adb.tap(ctx.serial, field.centerX, field.centerY)
+    input.tap(field.centerX, field.centerY, long = false)
     Thread.sleep(150)
-    val ok = ctx.adb.inputText(ctx.serial, text).ok
+    val ok = input.text(text)
     return finishAction(ctx, ok, "type", "\"$text\"", "adb", field, if (ok) null else "adb input text failed", step = Step.of("type", positionals = listOf(Journeys.stableSelector(tree, field), text)))
   }
 
   // ── scroll ─────────────────────────────────────────────────────────────────
 
   private fun scroll(rest: List<String>): Int {
-    args.requireKnown("ui scroll", setOf("up", "down", "left", "right", "distance", "app", "shot", "index", "max-width", "no-record"))
+    args.requireKnown("ui scroll", setOf("up", "down", "left", "right", "distance", "app", "shot", "index", "max-width", "no-record") + TARGET_OPTIONS)
     val ctx = context()
     val tree = dump(ctx)
     val direction = when {
@@ -303,9 +348,12 @@ internal class UiCommand(private val s: Session) {
     val vertical = direction == "up" || direction == "down"
     // A named container, or every scrollable on screen best first; the next one is tried when the first did
     // not move (a horizontal pager the size of the screen holding the vertical list, for one).
-    val candidates = if (rest.isNotEmpty()) listOf(scrollContainer(tree, rest, ctx.screen)) else scrollCandidates(tree, ctx.screen, vertical)
+    val candidates = if (rest.isNotEmpty()) listOf(scrollContainer(ctx, tree, rest)) else scrollCandidates(ctx, tree, vertical, final = true)
     // "Nothing moved" (exit 6) is only an answer when every scroll was sent and the screen read back after it.
     var unconfirmed: String? = null
+    var unconfirmedRemedy = READ_REMEDY
+    // Only "nothing here takes a scroll" on every candidate is final; a failed read or in-app scroll may pass again.
+    var retryable = false
     for (container in candidates) {
       val distance = args.int("distance") ?: (((if (vertical) container.height else container.width).takeIf { it > 0 } ?: 1600) * 6 / 10)
       val (dx, dy) = when (direction) {
@@ -316,7 +364,11 @@ internal class UiCommand(private val s: Session) {
       }
       val method = performScroll(ctx, container, dx, dy)
       if (method == null) {
-        unconfirmed = "could not scroll ${UiTree.describe(container)}: the in-app scroll and the adb swipe both failed"
+        unconfirmed = "could not scroll ${UiTree.describe(container)}: " + when {
+          ctx.app.input != null -> "the in-app scroll and the adb swipe both failed".also { retryable = true }
+          "ScrollBy" in container.actions -> "its in-app scroll failed, and ${noInput(ctx, "a swipe")}".also { retryable = true }
+          else -> "it publishes no scroll action, and ${noInput(ctx, "a swipe")}".also { unconfirmedRemedy = NO_SCROLL_REMEDY }
+        }
         continue
       }
       Thread.sleep(SETTLE_MS)
@@ -324,13 +376,17 @@ internal class UiCommand(private val s: Session) {
         dump(ctx)
       } catch (e: CliFailure) {
         unconfirmed = "${e.message} (after scrolling ${UiTree.describe(container)})"
+        retryable = true
         continue
       }
       if (motionSignature(after) != motionSignature(tree)) {
         return finishAction(ctx, true, "scroll $direction", "${distance}px in ${UiTree.describe(container)}", method, container, null, step = scrollStep(tree, container, rest, direction, distance))
       }
     }
-    unconfirmed?.let { why -> return finishAction(ctx, false, "scroll $direction", "", "semantics", null, "$why. $READ_REMEDY") }
+    unconfirmed?.let { why ->
+      val failCode = if (retryable) ExitCode.FAILED else ExitCode.USAGE
+      return finishAction(ctx, false, "scroll $direction", "", "semantics", null, "$why. $unconfirmedRemedy", failCode = failCode)
+    }
     return finishAction(
       ctx,
       false,
@@ -343,31 +399,48 @@ internal class UiCommand(private val s: Session) {
     )
   }
 
-  /** Scrolls [container] in-app, falling back to an adb swipe; the method used, or `null` when neither worked. */
+  /**
+   * Scrolls [container] in-app, falling back to an adb swipe where the target takes one; the method used, or
+   * `null` when nothing worked.
+   */
   private fun performScroll(ctx: Context, container: UiNode, dx: Int, dy: Int): String? {
     if ("ScrollBy" in container.actions) {
       val (ok, error) = actionOutcome(ctx.app.socket.action(container.id, "scroll", mapOf("dx" to "$dx.0", "dy" to "$dy.0")))
       if (ok) return "semantics"
       out.debug("in-app scroll failed ($error); falling back to an adb swipe")
     }
+    val input = ctx.app.input ?: return null
     val cx = container.centerX
     val cy = container.centerY
-    return if (ctx.adb.swipe(ctx.serial, cx + dx / 2, cy + dy / 2, cx - dx / 2, cy - dy / 2).ok) "adb" else null
+    return if (input.swipe(cx + dx / 2, cy + dy / 2, cx - dx / 2, cy - dy / 2)) "adb" else null
   }
 
   private fun motionSignature(tree: UiTree): List<String> = tree.motionSignature()
 
   /** The container a selector names: the node itself, or its nearest scrollable ancestor. */
-  private fun scrollContainer(tree: UiTree, rest: List<String>, screen: Pair<Int, Int>?): UiNode {
-    if (rest.isEmpty()) return scrollCandidates(tree, screen, vertical = true).first()
-    val node = pick(tree, Selector.parse(rest.joinToString(" ")), screen)
+  private fun scrollContainer(ctx: Context, tree: UiTree, rest: List<String>): UiNode {
+    if (rest.isEmpty()) return scrollCandidates(ctx, tree, vertical = true).first()
+    val node = pick(tree, Selector.parse(rest.joinToString(" ")), ctx.screen)
     return tree.actionTarget(node, "ScrollBy") ?: node
   }
 
-  /** Scrollable nodes on screen, the ones shaped like the direction first, larger before smaller. */
-  private fun scrollCandidates(tree: UiTree, screen: Pair<Int, Int>?, vertical: Boolean): List<UiNode> {
+  /**
+   * Scrollable nodes on screen, the ones shaped like the direction first, larger before smaller. [final]: with none
+   * and no swipe to send, no retry helps (`ui scroll`); `scroll-to` keeps it retryable, since its node may still come.
+   */
+  private fun scrollCandidates(ctx: Context, tree: UiTree, vertical: Boolean, final: Boolean = false): List<UiNode> {
+    val screen = ctx.screen
     val scrollables = tree.nodes.filter { "ScrollBy" in it.actions && visible(it, screen) }
     if (scrollables.isEmpty()) {
+      // Naming a container cannot help where no swipe can be sent: the iOS runtime (2.4.3) reads UIKit's
+      // accessibility mirror, which publishes taps only.
+      if (ctx.app.input == null) {
+        throw CliFailure(
+          if (final) ExitCode.USAGE else ExitCode.NOT_FOUND,
+          "Nothing on screen publishes a scroll action, and ${noInput(ctx, "a swipe")}.",
+          NO_SCROLL_REMEDY,
+        )
+      }
       throw CliFailure(ExitCode.NOT_FOUND, "Nothing scrollable on screen.", "Name a container: `hotswan ui scroll <selector>`.")
     }
     return scrollables.sortedWith(
@@ -387,13 +460,15 @@ internal class UiCommand(private val s: Session) {
    * moving); `--index N` instead asks the list itself to jump to item N.
    */
   private fun scrollTo(rest: List<String>): Int {
-    args.requireKnown("ui scroll-to", setOf("index", "up", "app", "shot", "timeout", "max-width", "no-record"))
+    args.requireKnown("ui scroll-to", setOf("index", "up", "app", "shot", "timeout", "max-width", "no-record") + TARGET_OPTIONS)
     val ctx = context()
     args.int("index")?.let { index ->
       val tree = dump(ctx)
-      val container = scrollContainer(tree, rest, ctx.screen)
+      // No later read finds a list here when the runtime publishes no scroll actions (iOS): final, not retried.
+      val final = ctx.app.input == null
+      val container = if (rest.isEmpty()) scrollCandidates(ctx, tree, vertical = true, final = final).first() else scrollContainer(ctx, tree, rest)
       val list = tree.actionTarget(container, "ScrollToIndex") ?: throw CliFailure(
-        ExitCode.NOT_FOUND,
+        if (final) ExitCode.USAGE else ExitCode.NOT_FOUND,
         "${UiTree.describe(container)} cannot scroll to an index (not a lazy list).",
       )
       val (ok, error) = actionOutcome(ctx.app.socket.action(list.id, "scrollToIndex", mapOf("index" to index.toString())))
@@ -414,7 +489,7 @@ internal class UiCommand(private val s: Session) {
 
       // The best-shaped scrollable that actually moves; a full-screen horizontal pager is skipped this way.
       var moved = false
-      for (container in scrollCandidates(tree, ctx.screen, vertical = true)) {
+      for (container in scrollCandidates(ctx, tree, vertical = true)) {
         val step = (container.height * 6 / 10).coerceAtLeast(200) * if (args.has("up")) -1 else 1
         performScroll(ctx, container, 0, step) ?: continue
         swipes++
@@ -450,10 +525,12 @@ internal class UiCommand(private val s: Session) {
   // ── wait / press ───────────────────────────────────────────────────────────
 
   private fun waitFor(rest: List<String>): Int {
-    args.requireKnown("ui wait", setOf("timeout", "gone", "app"))
+    args.requireKnown("ui wait", setOf("timeout", "gone", "app") + TARGET_OPTIONS)
     val selector = Selector.parse(rest.joinToString(" ").ifEmpty { throw UsageException("usage: hotswan ui wait <selector> [--gone] [--timeout 10s]") })
     val gone = args.has("gone")
     val ctx = context()
+    // A desktop runtime that reads no screen answers the same at every read: say so now, not after the timeout.
+    if (ctx.app.target == Target.DESKTOP) dump(ctx)
     val waited = awaitScreen(
       timeoutMs = args.durationMs("timeout") ?: 10_000,
       read = { dump(ctx) },
@@ -471,7 +548,7 @@ internal class UiCommand(private val s: Session) {
   }
 
   private fun press(rest: List<String>): Int {
-    args.requireKnown("ui press", setOf("app", "shot", "max-width", "no-record"))
+    args.requireKnown("ui press", setOf("app", "shot", "max-width", "no-record") + TARGET_OPTIONS)
     val key = rest.firstOrNull()?.lowercase() ?: throw UsageException("usage: hotswan ui press <back|home|enter|tab|menu|KEYCODE_…>")
     val code = when (key) {
       "back" -> "KEYCODE_BACK"
@@ -482,19 +559,26 @@ internal class UiCommand(private val s: Session) {
       "recents", "apps" -> "KEYCODE_APP_SWITCH"
       else -> if (key.startsWith("keycode_")) key.uppercase() else throw UsageException("unknown key '$key'")
     }
+    if (s.target() != Target.ANDROID) {
+      throw CliFailure(
+        ExitCode.USAGE,
+        "`ui press $key` sends an Android key event; the iOS simulator and a desktop window take none from the CLI.",
+        "Tap the app's own control instead, such as its back button: `hotswan ui tap \"Back\"` (see `hotswan ui tree`).",
+      )
+    }
     val adb = s.requireAdb()
     val device = s.device()
     val ok = adb.keyEvent(device.serial, code).ok
     if (ok && !args.has("no-record")) {
       s.workspace?.let { ws ->
         runCatching { s.androidApp(device.serial) }.getOrNull()?.let { app ->
-          runCatching { Journeys(ws).record(app.heartbeat.sessionId, app.packageName, Step.of("press", positionals = listOf(key))) }
+          runCatching { Journeys(ws).record(app.heartbeat.sessionId, Journeys.androidSlot(device.serial, app.packageName), Step.of("press", positionals = listOf(key))) }
         }
       }
     }
     val shot = if (ok && args.has("shot")) {
       Thread.sleep(SETTLE_MS)
-      saveShot(adb, device.serial)
+      saveShot(Capture.android(adb, device.serial))
     } else {
       null
     }
@@ -509,6 +593,9 @@ internal class UiCommand(private val s: Session) {
   }
 
   companion object {
+    /** Every `ui` subcommand takes these, to act on an app on another target. */
+    val TARGET_OPTIONS: Set<String> = setOf("target", "udid", "bundle-id")
+
     const val SETTLE_MS: Long = 350
     const val POLL_MS: Long = 250
 
@@ -516,6 +603,14 @@ internal class UiCommand(private val s: Session) {
     const val PAGE_LOAD_WAIT_MS: Long = 3_000
 
     const val READ_REMEDY: String = "Check that the app is still running (`hotswan status`); `hotswan logs --crash` shows a crash."
+
+    const val NO_SCROLL_REMEDY: String =
+      "Reach the node by tapping what leads to it (`hotswan ui tree`), or scroll the app yourself and try again."
+
+    const val NO_TYPE_REMEDY: String = "Type it in the app yourself, then go on with `hotswan ui tap` (see `hotswan ui tree`)."
+
+    const val DESKTOP_UI_REMEDY: String =
+      "`hotswan ui` and `journey` need an app runtime that reads its screen: Android and the iOS simulator today. Look at the window instead."
 
     const val OUTDATED_REMEDY: String = "`hotswan run` rebuilds and relaunches it with the HotSwan this project applies."
 

@@ -33,6 +33,12 @@
   native, and HotSwan names the pair with the remedy: renaming one of the two makes it hot-reloadable. The check errs
   toward keeping a class native, so a pair that would have compiled (two different reference types, say) stays native
   too.
+- **A reference to a private property with its own getter no longer crashes the build.** A function such as
+  `fun f() = run(::accent)` over `private val accent: Color get() = ...` (a custom or `by` getter, or a custom setter
+  the reference calls) failed with `Backend Internal error: Exception during IR lowering` and `Dispatch receiver type
+  ..._INTERP is not a subtype of ...`: HotSwan's copy of the function called the property's private accessor from
+  outside its class. Such a function is now left out of the copy, and the rest of its class is copied as before. The
+  same holds for `val r = ::count; r.set(1)` when `count` has a `protected set` in a superclass from another package.
 - **The literal fast path works when a convention plugin applies HotSwan.** With HotSwan applied from `build-logic`,
   no build script names it, and every literal edit took a full Gradle reload (`reason=gate-closed`). For a literal-only
   edit in such a module the IDE plugin now asks Gradle, once per build-file state, and opens the fast path where

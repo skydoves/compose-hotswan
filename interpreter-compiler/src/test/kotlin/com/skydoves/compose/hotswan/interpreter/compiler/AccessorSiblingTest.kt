@@ -76,7 +76,7 @@ class AccessorSiblingTest {
       sources = mapOf(
         "Interpreter.kt" to interpreterStub,
         "Composer.kt" to composerStub,
-        "Theme.kt" to source.trimIndent(),
+        PrivatePropertyReferenceRows.FILE_NAME to source.trimIndent(),
       ),
       instrumentObjects = instrumentObjects,
       excludePatterns = excludePatterns,
@@ -774,6 +774,29 @@ class AccessorSiblingTest {
     for (m in listOf("ui", "coerced", "defaulted")) {
       assertTrue("$m compiles with a sibling and must keep one: $sibling", m in sibling)
     }
+  }
+
+  // A bound reference to a PRIVATE property crashes the backend the same way when the property has a custom
+  // accessor (`run(::accent)` over `private val accent get() = ...`): the reference's getter, or the setter a
+  // mutable reference calls, is a private function the copy reaches from outside its class. A field-backed
+  // default accessor is read through the field instead and compiles. Each row was measured on the 2.3/2.4 line;
+  // "native" rows threw `Dispatch receiver type C_INTERP is not a subtype of C` without the guard, except the two
+  // marked below.
+
+  @Test fun `a bound reference to a private property with its own accessor keeps its holder native`() {
+    val wrong = mutableListOf<String>()
+    for (row in PrivatePropertyReferenceRows.rows) {
+      val r = runCatching { compile("propref-${row.name}", "package vm\n${row.source}") }.getOrElse { e ->
+        wrong += "${row.name}: the compile threw ${e.javaClass.simpleName}: ${e.message?.lineSequence()?.firstOrNull()}"
+        continue
+      }
+      val sibling = runCatching { methodsOf(r, "${row.owner}_INTERP").map { it.name } }.getOrDefault(emptyList())
+      val copied = "f" in sibling
+      if (copied == row.native) {
+        wrong += "${row.name}: `f` ${if (copied) "was copied but must stay native" else "stayed native but compiled with a sibling before"} (sibling: $sibling)"
+      }
+    }
+    assertTrue("${wrong.size} of ${PrivatePropertyReferenceRows.rows.size} rows wrong:\n" + wrong.joinToString("\n"), wrong.isEmpty())
   }
 
   private companion object {

@@ -443,7 +443,9 @@ internal object RealComposeK2Compiler {
     }
     val javaBin = File(System.getProperty("java.home"), "bin/java").absolutePath
     val process = ProcessBuilder(
-      listOf(javaBin, "-Xmx1g", "-cp", compilerCp.joinToString(File.pathSeparator)) +
+      // `-ea` as a Kotlin daemon runs: without it the backend's IR assertions stay silent and an ill-typed accessor
+      // compiles, so a ceiling test could not see the crash a user's build reports.
+      listOf(javaBin, "-Xmx1g", "-ea", "-cp", compilerCp.joinToString(File.pathSeparator)) +
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler" + args,
     ).directory(workDir).redirectErrorStream(true).start()
     val output = process.inputStream.bufferedReader().readLines()

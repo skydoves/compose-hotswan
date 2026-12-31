@@ -1353,6 +1353,43 @@ class FailSafeGuardTest {
     assertTrue("the constructor code was copied: $sib", sib.any { it.startsWith(ClassSplitter.CTOR_STATIC_HELPER_NAME) })
   }
 
+  private val crossPackageProtectedSetter = mapOf(
+    "Base.kt" to """
+      package vm.base
+      open class B {
+        var s: Int = 0
+          protected set
+        var t: Int = 0
+          protected set(v) { field = v + 1 }
+      }
+    """,
+    "Theme.kt" to """
+      package vm
+      class C : vm.base.B() {
+        fun f() { val r = ::s; r.set(1) }
+        fun g() { val r = ::t; r.set(1) }
+        fun ctl(): Int = 0
+      }
+    """,
+  )
+
+  /**
+   * A public getter beside a `protected set` in another package: the mutable reference calls the setter, so it needs
+   * the accessor issue 50's references do. Only the getter was asked, so `f` and `g` were copied and the backend
+   * asserted "vm.C_INTERP is not a subtype of vm.base.B", default setter or custom.
+   */
+  @Test fun `issue 50 - a mutable reference through a protected setter in another package keeps its holder native`() {
+    val sink = mutableListOf<SkipRecord>()
+    val r = compileMulti("user-super-xpkg-setter", crossPackageProtectedSetter, sink)
+    assertTrue("build must succeed: ${r.messages}", r.success)
+    val sib = siblingMethodsOf(r, "vm/C_INTERP")
+    assertTrue("the control is copied: $sib", "ctl" in sib)
+    listOf("f", "g").forEach { assertTrue("$it holds the reference and must stay native: $sib", it !in sib) }
+    val rows = sink.filter { it.fqClassName.startsWith("vm.C") }
+    assertEquals(listOf("vm.C.f", "vm.C.g"), rows.map { it.fqClassName }.sorted())
+    assertTrue("$rows", rows.all { it.reasonCode == SkipReasonCode.PROTECTED_ACROSS_PACKAGE })
+  }
+
   /** The A/B for the tests above: without the cast and the refusal the backend rejects the sibling, as the issue reports. */
   @Test fun `issue 50 - without the guard the backend asserts on the sibling's accessor`() {
     val previous = System.setProperty("hotswan.test.protectedAcrossPackageGuard", "false")

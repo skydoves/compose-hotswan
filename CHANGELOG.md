@@ -12,6 +12,16 @@
   iOS runtime publishes taps only, so a tap at a point, `ui scroll`, `ui type`, `ui long-tap` and `ui press` answer
   with the reason. In `hotswan mcp`, the ui, journey and status tools take `target`, `udid` and `bundleId` per
   call. `hotswan status --target desktop` reports a running Compose Desktop app.
+- **`hotswan run --target ios` starts the simulator app with the reload delta on.** The delta, the fast tier for
+  most edits, opens only in an app process started with `HOTSWAN_NATIVE_BLOCKS=1`, which the IDE sets and a plain
+  `xcrun simctl launch` does not: such an app took every edit on the full simulator reload, and the CLI result only
+  said `NOT_RENDERED` and pointed at `hotswan logs`, which reads logcat. `hotswan run --target ios` relaunches the
+  app Xcode installed with the variable, waits until the process it started serves HotSwan's port, and sets the
+  variable for later launches on that simulator too. It builds nothing. A reload whose delta the app refused for
+  this reason, or skipped because an earlier full reload moved the app, now says so with the remedy, and an iOS
+  reload that did not reach the screen names the simulator's log instead of `hotswan logs`. iOS remedies that said
+  to relaunch from Xcode or with a plain `simctl launch` name this command, and those that need a rebuild say
+  Xcode, not `hotswan run`. The MCP `hotswan_run` tool takes `target`, `udid` and `bundleId`.
 
 ### Fixed
 

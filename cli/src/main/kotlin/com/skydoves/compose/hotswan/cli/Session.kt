@@ -534,7 +534,7 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
       val live = liveIosServers(udid, servers, ownerOf)
       val chosen = live.filter { wanted == null || it.bundleId == wanted }.distinctBy { it.bundleId }
       chosen.singleOrNull()?.let { return it }
-      val launch = { bundle: String -> "Launch it (from Xcode, or `xcrun simctl launch $udid $bundle`), then try again." }
+      val launch = { bundle: String -> "Launch it with `${IosRun.command(udid, bundle)}`, then try again." }
       val stopped = servers.firstOrNull { it.bundleId == (wanted ?: servers.firstOrNull()?.bundleId) }
       val holder = stopped?.takeIf { it.port != IosServer.NO_PORT }?.let { ownerOf(it.port) }
       throw when {
@@ -547,7 +547,7 @@ internal class Session(val out: Out, val args: Args, private val cwd: File) {
           ExitCode.NOT_READY,
           "${stopped.bundleId} on $sim has no HotSwan server: every port ${Simctl.IOS_PORTS.first}..${Simctl.IOS_PORTS.last} was taken when it started.",
           "Quit what holds them (`lsof -nP -iTCP:${Simctl.IOS_PORTS.first}-${Simctl.IOS_PORTS.last} -sTCP:LISTEN` lists it), then relaunch " +
-            "${stopped.bundleId} (from Xcode, or `xcrun simctl launch $udid ${stopped.bundleId}`).",
+            "${stopped.bundleId}: `${IosRun.command(udid, stopped.bundleId)}`.",
         )
         stopped != null && holder != null -> CliFailure(
           ExitCode.NOT_READY,

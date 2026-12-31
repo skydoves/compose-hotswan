@@ -122,6 +122,7 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
       |
       |Loop
       |  run                  build, install and launch the app, then wait until it can be reloaded
+      |                       (--target ios: relaunch the simulator app Xcode installed, with the reload delta on)
       |  reload [files…]      push your edits into the running app and verify the screen
       |                       (--restart: rebuild, relaunch and walk back when it cannot reload live)
       |  watch                reload on every save
@@ -239,9 +240,15 @@ internal class Cli(private val stdout: PrintStream, private val stderr: PrintStr
       """.trimMargin(),
       "run" to """
         |hotswan run [--module :app] [--variant debug] [--no-build] [--journey <name>] [--activity <class>]
+        |hotswan run --target ios [--udid <UDID>] [--bundle-id <id>] [--journey <name>]
         |
         |Builds and installs the app module (installDebug), launches it, and waits until its HotSwan server
         |answers. Use it first, and whenever a reload says RESTART_REQUIRED.
+        |
+        |On the iOS simulator it builds nothing (Xcode builds and installs the app): it relaunches the
+        |installed app with HOTSWAN_NATIVE_BLOCKS=1, which the reload delta needs, and waits for its server.
+        |The app is --bundle-id, else the HotSwan app running there, else the one app on the simulator that
+        |ran with HotSwan. Later launches on that simulator get the variable too, until it shuts down.
         |
         |It starts the app's first launcher activity in its merged manifest (one whose filter also has the
         |DEFAULT category comes first), which is the app's own when a debug tool such as LeakCanary adds

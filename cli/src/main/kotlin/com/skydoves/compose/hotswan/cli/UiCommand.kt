@@ -76,7 +76,7 @@ internal class UiCommand(private val s: Session) {
 
   private fun dump(ctx: Context): UiTree {
     val shot = Capture.semantics(ctx.app.socket)
-    val tree = shot.tree ?: throw CliFailure(ExitCode.FAILED, "Could not read the screen: ${shot.error}", if (shot.outdated) OUTDATED_REMEDY else READ_REMEDY)
+    val tree = shot.tree ?: throw CliFailure(ExitCode.FAILED, "Could not read the screen: ${shot.error}", if (shot.outdated) outdatedRemedy(ctx.app.target) else READ_REMEDY)
     if (!tree.available) {
       // The desktop runtime answers but reads no screen yet (2.4.3: "implemented for Android hosts only"), and
       // no foreground or retry changes that.
@@ -612,7 +612,11 @@ internal class UiCommand(private val s: Session) {
     const val DESKTOP_UI_REMEDY: String =
       "`hotswan ui` and `journey` need an app runtime that reads its screen: Android and the iOS simulator today. Look at the window instead."
 
-    const val OUTDATED_REMEDY: String = "`hotswan run` rebuilds and relaunches it with the HotSwan this project applies."
+    /** The CLI rebuilds an Android app; Xcode builds the iOS one. */
+    fun outdatedRemedy(target: Target): String = when (target) {
+      Target.IOS -> "Rebuild and run it from Xcode with the HotSwan this project applies."
+      else -> "`hotswan run` rebuilds and relaunches it with the HotSwan this project applies."
+    }
 
     /**
      * `ui wait`'s loop: [read] until [matched], and at the deadline the answer from [timedOut]. A failed read is kept

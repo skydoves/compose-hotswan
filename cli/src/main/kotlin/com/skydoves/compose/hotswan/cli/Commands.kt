@@ -307,13 +307,57 @@ internal class StatusCommand(private val s: Session) {
 
 internal class RunCommand(private val s: Session) {
   fun run(): Int {
-    s.args.requireKnown("run", setOf("module", "variant", "no-build", "app", "timeout", "refresh", "journey", "activity"))
+    s.args.requireKnown("run", setOf("module", "variant", "no-build", "app", "timeout", "refresh", "journey", "activity", "target", "udid", "bundle-id"))
+    val ios = iosRequested()
     // As a reload ([BuildLock]): a reload beside this install would push into the app it is replacing. A
     // `reload --restart` runs this inside its own hold.
     return BuildLock.withLock(s.requireRoot(), timeoutMs, s.out::progress) { waited ->
       lockWaitMs = waited
-      runLocked()
+      if (ios) IosRun(s).run(s.args.durationMs("timeout")?.let { it - lockWaitMs }, journeySteps()) else runLocked()
     }
+  }
+
+  /**
+   * `--target ios`, or an option only iOS has. Without either `run` stays Android's: it never probes for a running
+   * app, so a simulator app left running does not take over an Android user's `run`.
+   */
+  private fun iosRequested(): Boolean {
+    val args = s.args
+    val ios = when (args.value("target")?.lowercase()) {
+      null -> Session.namedTarget(args.has("device") || args.has("app"), args.has("udid") || args.has("bundle-id")) == Target.IOS
+      else -> when (s.target()) {
+        Target.IOS -> true
+        Target.ANDROID -> false
+        Target.DESKTOP -> throw CliFailure(
+          ExitCode.USAGE,
+          "`hotswan run` starts an Android or iOS simulator app.",
+          "Start a Compose Desktop app with `./gradlew <module>:run` (or from the IDE); `hotswan reload --target desktop` then reloads it.",
+        )
+      }
+    }
+    if (ios) {
+      // The iOS app is built and installed by Xcode, so these would be silently ignored. The other platform's
+      // global options (--device and --app here, --udid and --bundle-id on Android) are not refused: `hotswan mcp`
+      // passes a server's own to every call, and the ui commands ignore them the same way.
+      listOf("module", "variant", "activity").firstOrNull { args.has(it) }?.let { option ->
+        throw CliFailure(
+          ExitCode.USAGE,
+          "--$option is an Android option; `hotswan run --target ios` relaunches the app Xcode installed.",
+          "Drop --$option.",
+        )
+      }
+    }
+    return ios
+  }
+
+  /** The saved journey `--journey` names, loaded before anything starts: a misspelt one fails now. */
+  private fun journeySteps(): List<Step>? = s.args.value("journey")?.let { name ->
+    val journeys = Journeys(s.requireWorkspace())
+    journeys.load(name) ?: throw CliFailure(
+      ExitCode.NOT_FOUND,
+      "No journey named $name.",
+      journeys.names().takeIf { it.isNotEmpty() }?.let { "Saved: ${it.joinToString()}." } ?: "Save one with `hotswan journey save <name>`.",
+    )
   }
 
   /** `--timeout`, for the wait for another hotswan build and this install together. */
@@ -340,14 +384,7 @@ internal class RunCommand(private val s: Session) {
       )
     s.pluginProblem(model.hotswanVersion)?.let { throw it }
     // A misspelt journey fails now, not after a build and an install.
-    val journeySteps = args.value("journey")?.let { name ->
-      val journeys = Journeys(ws)
-      journeys.load(name) ?: throw CliFailure(
-        ExitCode.NOT_FOUND,
-        "No journey named $name.",
-        journeys.names().takeIf { it.isNotEmpty() }?.let { "Saved: ${it.joinToString()}." } ?: "Save one with `hotswan journey save <name>`.",
-      )
-    }
+    val journeySteps = journeySteps()
     val variant = args.value("variant") ?: ws.config("variant${module.path}")
     var installTask: String? = null
     if (!args.has("no-build")) {

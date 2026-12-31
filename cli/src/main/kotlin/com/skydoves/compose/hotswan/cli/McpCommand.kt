@@ -93,6 +93,9 @@ internal class McpCommand(
   private val targetProp = prop("string", "android, desktop or ios (default: the server's --target, else the one running: an Android device, a desktop app, a booted simulator).") {
     put("enum", JsonArray(listOf("android", "desktop", "ios").map(::JsonPrimitive)))
   }
+  private val runTargetProp = prop("string", "android or ios (default: the server's --target, else android; run probes for no running app).") {
+    put("enum", JsonArray(listOf("android", "ios").map(::JsonPrimitive)))
+  }
   private val udidProp = prop("string", "The iOS simulator, when several are booted.")
   private val shotProp = prop("boolean", "Return a screenshot once the screen settles.")
   private val bundleIdProp = prop("string", "The iOS app's bundle id, when several apps on the simulator run HotSwan.")
@@ -123,13 +126,14 @@ internal class McpCommand(
     ),
     Tool(
       "hotswan_run",
-      "Build, install and launch the app, then wait until it can be hot reloaded. Use first, and when a reload says RESTART_REQUIRED.",
+      "Build, install and launch the app, then wait until it can be hot reloaded. Use first, and when a reload says RESTART_REQUIRED. " +
+        "On the iOS simulator it builds nothing: it relaunches the installed app with the reload delta on.",
       mapOf(
-        "noBuild" to prop("boolean", "Relaunch the installed app without building."),
+        "noBuild" to prop("boolean", "Android: relaunch the installed app without building."),
         "journey" to prop("string", "After launch, replay this saved journey to reach a screen."),
-        "module" to prop("string", "The app module to build (a Gradle path like :app)."),
-        "variant" to prop("string", "The build variant (default debug)."),
-        "activity" to prop("string", "Start this activity (a class name, or .Name relative to the application id) instead of the launcher one."),
+        "module" to prop("string", "Android: the app module to build (a Gradle path like :app)."),
+        "variant" to prop("string", "Android: the build variant (default debug)."),
+        "activity" to prop("string", "Android: start this activity (a class name, or .Name relative to the application id) instead of the launcher one."),
       ),
       argv = { a ->
         listOf("run") + flag(a, "noBuild", "no-build") + opt(a, "journey") + opt(a, "module") + opt(a, "variant") + opt(a, "activity")
@@ -243,11 +247,11 @@ internal class McpCommand(
     Tool("hotswan_status", "The device, the running app and the last reload.", emptyMap(), argv = { listOf("status") }),
     Tool("hotswan_doctor", "Check everything a reload needs (Java, adb, device, plugin, app, versions), with fixes.", emptyMap(), argv = { listOf("doctor") }),
   ).map { t ->
-    // `ui`, `journey` and `status` take the target options too; a call names its app like a reload call does.
+    // `ui`, `journey`, `status` and `run` take the target options too; a call names its app like a reload call does.
     // They go before the command words, so they never land after a selector's `--`.
     if (t.name !in PER_CALL_TARGET) return@map t
     t.copy(
-      properties = t.properties + mapOf("target" to targetProp, "udid" to udidProp, "bundleId" to bundleIdProp),
+      properties = t.properties + mapOf("target" to if (t.name == "hotswan_run") runTargetProp else targetProp, "udid" to udidProp, "bundleId" to bundleIdProp),
       argv = { a -> callTarget(a) + opt(a, "udid") + opt(a, "bundleId", "bundle-id") + t.argv(a) },
     )
   }
@@ -431,7 +435,7 @@ internal class McpCommand(
     /** The tools whose command takes [UiCommand.TARGET_OPTIONS] per call, beside the server's own. */
     private val PER_CALL_TARGET: Set<String> = setOf(
       "hotswan_ui_tree", "hotswan_ui_tap", "hotswan_ui_type", "hotswan_ui_scroll", "hotswan_ui_scroll_to", "hotswan_ui_wait",
-      "hotswan_ui_press", "hotswan_journey", "hotswan_status",
+      "hotswan_ui_press", "hotswan_journey", "hotswan_status", "hotswan_run",
     )
 
     /** The server-level target options each tool's command takes (`hotswan screenshot` has no --bundle-id). */

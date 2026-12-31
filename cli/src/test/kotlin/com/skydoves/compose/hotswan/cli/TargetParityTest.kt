@@ -139,7 +139,7 @@ class TargetParityTest {
     val crashed = ReloadCommand.iosCrashVerdict(applied, "SIM", "com.a", 87317) { false }!!
     assertEquals(ReloadOutcome.APP_CRASHED, crashed.outcome)
     assertEquals("the app process (pid 87317) ended during the reload (the reload itself reported: :app:shared (ios): applied)", crashed.message)
-    assertTrue(crashed.remedy!!, crashed.remedy!!.contains("xcrun simctl launch SIM com.a"))
+    assertTrue(crashed.remedy!!, crashed.remedy!!.contains("`hotswan run --target ios --udid SIM --bundle-id com.a` relaunches it"))
     assertNull(ReloadCommand.iosCrashVerdict(applied, "SIM", "com.a", 87317) { true })
     assertNull(
       ReloadCommand.iosCrashVerdict(applied, "SIM", null, null) {
@@ -178,7 +178,7 @@ class TargetParityTest {
     val stopped = failure(pick(null, listOf(a), live = emptySet()))
     assertEquals(ExitCode.NOT_READY, stopped.code)
     assertEquals("com.a on iPhone 17 is not running: its HotSwan port 8601 does not answer.", stopped.message)
-    assertTrue(stopped.remedy!!, stopped.remedy!!.contains("xcrun simctl launch SIM com.a"))
+    assertTrue(stopped.remedy!!, stopped.remedy!!.contains("`hotswan run --target ios --udid SIM --bundle-id com.a`"))
 
     val unknown = failure(pick("com.c", listOf(a), live = setOf(8601)))
     assertEquals(ExitCode.NOT_READY, unknown.code)

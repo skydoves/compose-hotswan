@@ -70,7 +70,9 @@ import org.jetbrains.kotlin.ir.expressions.IrFunctionReference
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrInstanceInitializerCall
+import org.jetbrains.kotlin.ir.expressions.IrPropertyReference
 import org.jetbrains.kotlin.ir.expressions.IrRichFunctionReference
+import org.jetbrains.kotlin.ir.expressions.IrRichPropertyReference
 import org.jetbrains.kotlin.ir.expressions.IrSetField
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
@@ -852,9 +854,17 @@ internal class ClassSplitter(
    *   at SyntheticAccessorGenerator.makeSimpleFunctionAccessor(SyntheticAccessorGenerator.kt:175)
    * ```
    *
-   * Two shapes trigger it, both a callable reference to a `private` function of the class being
+   * Three shapes trigger it, each a callable reference that calls a `private` function of the class being
    * siblinged (in a class or an `object`):
    *  - a direct reference, `::privateFun`;
+   *  - a bound reference to a private property whose accessor is a function, `run(::accent)` over
+   *    `private val accent get() = ...`: a custom or delegated getter, or a custom setter that a mutable
+   *    reference (`val r = ::x; r.set(1)`) calls. A default accessor is read through the field and copies fine.
+   *    `run(::x)` over a custom setter compiles too, since the inlined `run` calls only the getter, but is kept
+   *    native: whether a reference is built with its setter is the inliner's call, as with the SAM adapters. The
+   *    crash needs the reference bound to the sibling's own `this` (implicit, explicit or a captured `this@C`); one
+   *    bound to another instance or to an object by name, or read only for its `name`, compiles, and is kept native
+   *    as well: a missed `this` crashes the build, a refusal keeps one function compiled;
    *  - an ADAPTED reference under a SAM conversion, `flow.collect(::privateFun)` or `Clicker(::privateFun)`
    *    (#32). Its symbol is a local adapter and the private fun is only its `reflectionTarget`
    *    (the conversion wraps the bare reference or, for a SAM constructor, the adapter block); the SAM lowering
@@ -864,8 +874,8 @@ internal class ClassSplitter(
    *    here, since which adapters fold is a backend detail.
    *
    * Calling a private function, reading or writing a private field (also from a lambda), references to
-   * protected, internal or public functions or to a private property, and adapted references without a SAM
-   * conversion (`flow.map(::privateFun)`) all copy fine, so the predicate is deliberately no wider.
+   * protected, internal or public functions, unbound property references (`C::p`), and adapted references
+   * without a SAM conversion (`flow.map(::privateFun)`) all copy fine, so the predicate is deliberately no wider.
    *
    * Asked of the original body, before the rewrite.
    */
@@ -895,6 +905,12 @@ internal class ClassSplitter(
           target.visibility == DescriptorVisibilities.PRIVATE ||
             target.visibility == DescriptorVisibilities.PRIVATE_TO_THIS
           )
+
+    // A bound property reference calls the property's accessors, so one whose accessor is a private FUNCTION needs
+    // the same accessor `::privateFun` does: a custom or delegated getter, or a custom setter a mutable reference
+    // calls. Default accessors are not functions on the JVM (the reference reads the field) and copy fine.
+    fun isPrivateAccessorFunction(accessor: IrSimpleFunction?): Boolean =
+      accessor != null && accessor.origin != IrDeclarationOrigin.DEFAULT_PROPERTY_ACCESSOR && isPrivateMemberOfOwner(accessor)
     var found = false
     val visitor = object : IrVisitorVoid() {
       override fun visitElement(element: IrElement) {
@@ -902,6 +918,26 @@ internal class ClassSplitter(
         if (element is IrFunctionReference && isPrivateMemberOfOwner(element.symbol.owner)) {
           found = true
           return
+        }
+        if (element is IrPropertyReference && element.dispatchReceiver != null &&
+          (isPrivateAccessorFunction(element.getter?.owner) || isPrivateAccessorFunction(element.setter?.owner))
+        ) {
+          found = true
+          return
+        }
+        // Kotlin 2.5's rich shape. Its backend asserts on a local delegate (`val y by this::x`) and, without `-ea`,
+        // emits an ill-typed accessor for the rest; the verdict is the same on every line.
+        if (element is IrRichPropertyReference && element.boundValues.isNotEmpty()) {
+          val property = element.reflectionTargetSymbol?.owner as? IrProperty
+          if (property != null &&
+            (
+              isPrivateAccessorFunction(property.getter) ||
+                (element.setterFunction != null && isPrivateAccessorFunction(property.setter))
+              )
+          ) {
+            found = true
+            return
+          }
         }
         // Kotlin 2.5's Fir2Ir builds every reference as an `IrRichFunctionReference` (2.3/2.4 upgrade to it
         // only after the IR plugins). Its `invokeFunction` is an `ADAPTER_FOR_CALLABLE_REFERENCE` exactly when
@@ -1509,9 +1545,13 @@ internal class ClassSplitter(
           // in the shape before Kotlin 2.5 and in the rich one 2.5 hands plugins.
           is IrFunctionReference -> (element.symbol.owner as? IrSimpleFunction)?.let { reach(it) }
           is IrRichFunctionReference -> (element.reflectionTargetSymbol?.owner as? IrSimpleFunction)?.let { reach(it) }
-          is org.jetbrains.kotlin.ir.expressions.IrPropertyReference -> (element.getter ?: element.setter)?.owner?.let { reach(it) }
+          // Both accessors: a public getter beside a `protected set` still hands the mutable reference that setter.
+          is org.jetbrains.kotlin.ir.expressions.IrPropertyReference ->
+            listOfNotNull(element.getter?.owner, element.setter?.owner).firstNotNullOfOrNull { reach(it) }
           is org.jetbrains.kotlin.ir.expressions.IrRichPropertyReference ->
-            (element.reflectionTargetSymbol?.owner as? IrProperty)?.let { p -> (p.getter ?: p.setter)?.let { reach(it) } }
+            (element.reflectionTargetSymbol?.owner as? IrProperty)?.let { p ->
+              listOfNotNull(p.getter, p.setter?.takeIf { element.setterFunction != null }).firstNotNullOfOrNull { reach(it) }
+            }
           is org.jetbrains.kotlin.ir.expressions.IrFieldAccessExpression -> reachDeclaration(element.symbol.owner, userClass)
           else -> null
         }

@@ -44,12 +44,12 @@ class CeilingAccessorSiblingTest {
     }
   """
 
-  private fun compileOnCeiling(dir: String, source: String): RealComposeK2Compiler.Result {
+  private fun compileOnCeiling(dir: String, source: String, fileName: String = "Vm.kt"): RealComposeK2Compiler.Result {
     val r = RealComposeK2Compiler.compile(
       ceiling = true,
       workDir = tmp.newFolder(dir),
       moduleName = dir,
-      sources = mapOf("Interpreter.kt" to interpreterStub, "Vm.kt" to source),
+      sources = mapOf("Interpreter.kt" to interpreterStub, fileName to source),
       hotswanPluginOptions = listOf("dispatchRewriteEnabled=true", "instrumentObjects=true"),
     )
     assertTrue("compile of $dir must succeed: ${r.pluginLog}", r.exitOk && r.errors.isEmpty())
@@ -177,5 +177,18 @@ class CeilingAccessorSiblingTest {
     for (m in listOf("ui", "coerced", "defaulted", "callsPrivate", "refsProtected", "refsPublic")) {
       assertTrue("$m is siblinged on the catalog line and must be here too: $sibling", m in sibling)
     }
+  }
+
+  // 2.5 hands the plugin an `IrRichPropertyReference`, so this is the only run of that branch of the guard.
+  @Test fun `a bound reference to a private property with its own accessor gets the catalog line's verdict`() {
+    val wrong = mutableListOf<String>()
+    for (row in PrivatePropertyReferenceRows.rows) {
+      val r = compileOnCeiling("propref-${row.name}", "package vm\n${row.source}", PrivatePropertyReferenceRows.FILE_NAME)
+      val sibling = r.bytesOf("${row.owner}_INTERP")?.let { siblingMethods(r, "${row.owner}_INTERP") }.orEmpty()
+      if (("f" in sibling) == row.native) {
+        wrong += "${row.name}: `f` ${if (row.native) "was copied but the catalog line keeps it native" else "stayed native but the catalog line copies it"} (sibling: $sibling)"
+      }
+    }
+    assertTrue("${wrong.size} of ${PrivatePropertyReferenceRows.rows.size} rows wrong:\n" + wrong.joinToString("\n"), wrong.isEmpty())
   }
 }

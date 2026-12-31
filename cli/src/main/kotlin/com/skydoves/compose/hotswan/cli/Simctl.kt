@@ -196,6 +196,43 @@ internal object Simctl {
     return out
   }
 
+  /**
+   * `simctl get_app_container`: where [bundleId] is installed on [udid], its `app` bundle or its `data` container.
+   * Exits non-zero when the app is not installed there.
+   */
+  fun appContainer(udid: String, bundleId: String, kind: String): ProcResult =
+    Proc.run(listOf("xcrun", "simctl", "get_app_container", udid, bundleId, kind), 15_000)
+
+  /**
+   * Sets [name] in the simulator's `launchd`, so every app started on [udid] from now on gets it, until the simulator
+   * shuts down (seen on a plain `simctl launch`). The IDE arms its iOS session the same way.
+   */
+  fun setLaunchEnv(udid: String, name: String, value: String): ProcResult =
+    Proc.run(listOf("xcrun", "simctl", "spawn", udid, "launchctl", "setenv", name, value), 15_000)
+
+  /**
+   * Starts [bundleId] on [udid] with [env] in its environment (`SIMCTL_CHILD_<name>`, which simctl passes to the app
+   * without the prefix), ending a running copy first.
+   */
+  fun launch(udid: String, bundleId: String, env: Map<String, String>): ProcResult = Proc.run(
+    listOf("xcrun", "simctl", "launch", "--terminate-running-process", udid, bundleId),
+    30_000,
+    env = env.mapKeys { (k, _) -> "SIMCTL_CHILD_$k" },
+  )
+
+  /** The pid in `simctl launch`'s answer, `<bundle id>: <pid>`. */
+  internal fun parseLaunchPid(text: String, bundleId: String): Int? {
+    val launched = Regex("^${Regex.escape(bundleId)}: (\\d+)$")
+    return text.lineSequence().firstNotNullOfOrNull { launched.find(it.trim())?.groupValues?.get(1)?.toIntOrNull() }
+  }
+
+  /** [key] of the `Info.plist` in an `.app` directory. */
+  fun infoPlistValue(app: File, key: String): String? {
+    val plist = File(app, "Info.plist").takeIf { it.isFile } ?: return null
+    val result = Proc.run(listOf("plutil", "-extract", key, "raw", "-o", "-", plist.path), 5_000)
+    return result.text.trim().takeIf { result.ok && it.isNotEmpty() }
+  }
+
   /** Whether process [pid] still runs. */
   fun alive(pid: Int): Boolean = ProcessHandle.of(pid.toLong()).map { it.isAlive }.orElse(false)
 
@@ -205,11 +242,7 @@ internal object Simctl {
   /** A simulator app's executable: group 1 is its `.app` directory, group 2 the simulator's udid. */
   internal val SIMULATOR_APP: Regex = Regex("""^(.*/Devices/([^/]+)/data/Containers/Bundle/Application/[^/]+/[^/]+\.app)/""")
 
-  private fun appBundleId(app: File): String? {
-    val plist = File(app, "Info.plist").takeIf { it.isFile } ?: return null
-    val result = Proc.run(listOf("plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", plist.path), 5_000)
-    return result.text.trim().takeIf { result.ok && it.isNotEmpty() }
-  }
+  private fun appBundleId(app: File): String? = infoPlistValue(app, "CFBundleIdentifier")
 
   /** The bundle id a data container belongs to, from the metadata plist the simulator keeps in it. */
   private fun containerBundleId(container: File): String? {
@@ -218,7 +251,8 @@ internal object Simctl {
     return result.text.trim().takeIf { result.ok && it.isNotEmpty() }
   }
 
-  private const val PORT_FILE: String = "Documents/hotswan_v2_port"
+  /** Where the runtime publishes its port, under the app's data container. */
+  const val PORT_FILE: String = "Documents/hotswan_v2_port"
 
   /** The default simulator device set, the one Xcode and `simctl` use. */
   private val DEVICES_DIR: File = File(System.getProperty("user.home"), "Library/Developer/CoreSimulator/Devices")

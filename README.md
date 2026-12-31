@@ -100,6 +100,14 @@ hotswan run             # builds, installs and launches the app
 hotswan reload          # pushes the edit and compares the screen before and after
 ```
 
+On the iOS simulator, build and install the app from Xcode, then `hotswan run --target ios` relaunches it with
+`HOTSWAN_NATIVE_BLOCKS=1`, the variable the reload delta (the fast tier for most edits) needs, and
+`hotswan reload --target ios` pushes each edit. An app started without it, with a plain `xcrun simctl launch`
+or from Xcode before that, takes every edit on the slower full simulator reload. To start it yourself with the
+variable, run `SIMCTL_CHILD_HOTSWAN_NATIVE_BLOCKS=1 xcrun simctl launch --terminate-running-process <udid> <bundle id>`.
+The IDE plugin sets it for apps launched after its HotSwan session starts, while its "iOS reload delta" setting is on
+(the default).
+
 If your build applies HotSwan only behind a Gradle property, pass it to every build the CLI starts with
 `--gradle-arg -Pyour.property=true`, or list it under `"gradleArgs"` in `.hotswan/cli/config.json`. Both need
 the 2.4.3 CLI or newer.

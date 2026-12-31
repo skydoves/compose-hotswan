@@ -56,7 +56,8 @@ internal class ReloadResult(
 /** Classifies the receipt and the Gradle run into one [ReloadResult]. Pure; unit-tested. */
 internal object ReloadVerdict {
 
-  fun of(receipt: Receipt?, gradle: GradleRun): ReloadResult {
+  /** [iosUdid] is the simulator an iOS reload ran on, for remedies that name it. */
+  fun of(receipt: Receipt?, gradle: GradleRun, iosUdid: String? = null): ReloadResult {
     val legs = receipt?.legs.orEmpty()
     val errors = gradle.compileErrors
     if (errors.isNotEmpty()) {
@@ -74,7 +75,7 @@ internal object ReloadVerdict {
         val why = gradle.whatWentWrong ?: if (gradle.timedOut) "Gradle timed out" else "Gradle exited ${gradle.exitCode}"
         return ReloadResult(ReloadOutcome.FAILED, why, remedyFor(why), legs, errors)
       }
-      return fromLegs(legs, gradle)
+      return fromLegs(legs, gradle, iosUdid)
     }
     // No legs: an upstream task failed before any reload task could run, or an old plugin wrote no receipt.
     if (!gradle.ok) {
@@ -90,7 +91,7 @@ internal object ReloadVerdict {
    * INSTANT that installed nothing, or a device that says the screen was not reached); caveated when it was
    * partial or declined classes; unconfirmed when the device could not vouch for the screen.
    */
-  private fun fromLegs(legs: List<ReceiptLeg>, gradle: GradleRun): ReloadResult {
+  private fun fromLegs(legs: List<ReceiptLeg>, gradle: GradleRun, iosUdid: String?): ReloadResult {
     fun msg(leg: ReceiptLeg) = leg.failure ?: leg.message.ifBlank { leg.outcome }
     legs.firstOrNull { it.outcome == "RESTART_REQUIRED" }?.let {
       return ReloadResult(ReloadOutcome.RESTART_REQUIRED, msg(it), restartRemedy(it), legs, emptyList())
@@ -126,13 +127,16 @@ internal object ReloadVerdict {
     if (applied.isEmpty()) {
       if (stale.isNotEmpty()) {
         val notRendered = stale.firstOrNull { it.reachedScreen == false }
+        // `hotswan logs` reads logcat, and a plain `hotswan run` starts the Android app.
+        val ios = stale.all { it.leg == "ios" }
         return ReloadResult(
           if (notRendered != null) ReloadOutcome.NOT_RENDERED else ReloadOutcome.NOTHING_APPLIED,
           stale.joinToString("; ") { describeStale(it) },
-          if (notRendered != null) {
-            "Check `hotswan logs`; if it persists, restart the app (`hotswan run`)."
-          } else {
-            "Nothing reached the app. Restart it (`hotswan run`) if this repeats."
+          when {
+            notRendered != null && ios -> iosNotRenderedRemedy(iosUdid ?: "booted")
+            notRendered != null -> "Check `hotswan logs`; if it persists, restart the app (`hotswan run`)."
+            ios -> "Nothing reached the app. Relaunch it (`hotswan run --target ios`) if this repeats."
+            else -> "Nothing reached the app. Restart it (`hotswan run`) if this repeats."
           },
           legs,
           emptyList(),
@@ -142,7 +146,7 @@ internal object ReloadVerdict {
         return ReloadResult(
           ReloadOutcome.NOTHING_APPLIED,
           msg(it),
-          "The in-place iOS path declined this edit and no full simulator reload could run; relaunch the app from Xcode.",
+          "The in-place iOS path declined this edit and no full simulator reload could run; rebuild and run the app from Xcode.",
           legs,
           emptyList(),
         )
@@ -180,7 +184,12 @@ internal object ReloadVerdict {
     return ReloadResult(
       if (partial) ReloadOutcome.PARTIAL else ReloadOutcome.APPLIED,
       notes.joinToString("; "),
-      if (partial) "Part of the edit did not apply; `hotswan run` reinstalls to pick it up." else null,
+      when {
+        !partial -> null
+        // The CLI builds no iOS app, so only Xcode installs what the simulator leg declined.
+        legs.all { it.leg == "ios" } -> "Part of the edit did not apply; rebuild and run the app from Xcode to pick it up."
+        else -> "Part of the edit did not apply; `hotswan run` reinstalls to pick it up."
+      },
       legs,
       emptyList(),
     )
@@ -231,6 +240,33 @@ internal object ReloadVerdict {
       (leg.outcome == "INSTANT" && leg.acceptedClasses == 0) ||
       (leg.reachedScreen == false && leg.outcome != "NO_CLASSES")
 
+  /** The simulator's log carries the runtime's own account of a reload: every line it writes has `HOTSWAN` in it. */
+  fun iosNotRenderedRemedy(udid: String): String =
+    "The app's HotSwan lines are in the simulator's log: `xcrun simctl spawn $udid log show --last 2m --style compact " +
+      "--predicate 'eventMessage CONTAINS \"HOTSWAN\"'`. If it repeats, relaunch the app with `${IosRun.command(udid, null)}`."
+
+  /**
+   * A warning when the reload delta could not be used for a reason only a relaunch removes, so every edit takes the
+   * full simulator reload and only the task's own note said why: the app was started without
+   * [IosRun.NATIVE_BLOCKS_ENV] (it refuses the delta), or an earlier full reload left it on a framework a delta cannot
+   * reach (the task then skips the delta until the app restarts). [lines] are the reload tasks' `hotswan-ios:` lines;
+   * both sentences are the task's own (`iosDeltaRefusalReason`, `iosDeltaRouteFor`), worded so since before 2.4.3.
+   */
+  fun iosDeltaOffWarning(lines: List<String>, udid: String, bundleId: String?): String? {
+    val notes = lines.filter { it.startsWith("hotswan-ios: note") }
+    val launch = "`SIMCTL_CHILD_${IosRun.NATIVE_BLOCKS_ENV}=1 xcrun simctl launch --terminate-running-process $udid ${bundleId ?: "<bundle id>"}`"
+    val run = "`${IosRun.command(udid, bundleId)}`"
+    return when {
+      notes.any { "native-block path is OFF" in it } ->
+        "the app was started without ${IosRun.NATIVE_BLOCKS_ENV}=1, so it refused the reload delta and edits take the full " +
+          "simulator reload. $run relaunches it with the delta on (or $launch)."
+      notes.any { "a delta cannot reach" in it } ->
+        "the app runs a framework an earlier full reload delivered, which the reload delta cannot reach, so edits take the " +
+          "full simulator reload until the app restarts: $run relaunches it with the delta on (or $launch)."
+      else -> null
+    }
+  }
+
   private fun describeStale(leg: ReceiptLeg): String = "${leg.module} (${leg.leg}): " + when {
     leg.reachedScreen == false -> leg.renderCaveat ?: "the classes were applied but the edit did not reach the screen"
     leg.outcome == "INSTANT" -> "the in-place push installed nothing"
@@ -239,7 +275,7 @@ internal object ReloadVerdict {
   }
 
   private fun restartRemedy(leg: ReceiptLeg): String = when (leg.leg) {
-    "ios" -> "This change needs a fresh process: relaunch the app on the simulator (from Xcode)."
+    "ios" -> "This change needs a fresh process: rebuild and run the app from Xcode."
     "desktop" -> "This change needs a fresh process: restart the desktop app (`./gradlew :<module>:run`)."
     else -> "This change needs a fresh process: run `hotswan run` (rebuild, reinstall, relaunch), or `hotswan reload --restart`."
   }
@@ -911,6 +947,7 @@ internal class ReloadCommand(private val s: Session) {
     }
     val first = fastTasks.ifEmpty { fullTasks }
     var ran = first
+    val gradleRuns = ArrayList<GradleRun>()
     var gradle = runGradle(
       root,
       run,
@@ -920,6 +957,7 @@ internal class ReloadCommand(private val s: Session) {
       extraArgs = props + if (fastTasks.isEmpty()) baseNameArg(first, first) else emptyList(),
       onReloadTaskStart = { reloadTaskStarted.set(true) },
     )
+    gradleRuns += gradle
     var receipt = Receipt.readFresh(root, t0, first)
     // The fast leg refuses shapes it cannot express in place and leaves them to the full (relink) leg, which is
     // only registered when a base name is passed.
@@ -936,10 +974,11 @@ internal class ReloadCommand(private val s: Session) {
         extraArgs = props + baseNameArg(fullTasks, fullTasks) + "-PhotswanIosReuseFastCompile=true",
         logName = "gradle-full.log",
       )
+      gradleRuns += gradle
       receipt = Receipt.readFresh(root, t1, fullTasks)
     }
     receipt?.let { copyReceipt(root, run) }
-    var verdict = ReloadVerdict.of(receipt, gradle)
+    var verdict = ReloadVerdict.of(receipt, gradle, iosUdid = udid)
     val found = runCatching { appLookup.get(30, TimeUnit.SECONDS) }.getOrElse { Result.failure(it) }
     val app = found.getOrNull()
     val appProblem = found.exceptionOrNull()?.let { e -> "the app was not found (${e.message ?: e.javaClass.simpleName})" }
@@ -972,9 +1011,11 @@ internal class ReloadCommand(private val s: Session) {
     }
     // Modules without an iOS target hold nothing this target can reload, so they do not keep the baseline back.
     if (verdict.outcome.ok) save(ws, advance)
+    val deltaOff = ReloadVerdict.iosDeltaOffWarning(gradleRuns.flatMap { it.hotswanLines }, udid, app?.id ?: args.value("bundle-id"))
     return print(
       verdict.outcome, verdict.message, verdict.remedy, receipt, ran, changes, verdict.errors, System.currentTimeMillis() - t0, gradle,
       screen, null, run, Target.IOS, null,
+      extraWarnings = listOfNotNull(deltaOff),
       screenNotChecked = if (args.has("no-verify")) "--no-verify" else appProblem,
     )
   }
@@ -1274,7 +1315,7 @@ internal class ReloadCommand(private val s: Session) {
       return ReloadResult(
         ReloadOutcome.APP_CRASHED,
         "the app process (pid $pid) ended during the reload$was",
-        "Its crash report is the newest ~/Library/Logs/DiagnosticReports/*.ips; relaunch it from Xcode, or `xcrun simctl launch $udid ${bundleId ?: "<bundle id>"}`.",
+        "Its crash report is the newest ~/Library/Logs/DiagnosticReports/*.ips; `${IosRun.command(udid, bundleId)}` relaunches it.",
         verdict.legs,
         verdict.errors,
       )

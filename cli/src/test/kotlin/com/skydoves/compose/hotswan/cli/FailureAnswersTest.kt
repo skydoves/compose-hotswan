@@ -168,13 +168,13 @@ class FailureAnswersTest {
     assertNull("screenshot has no --bundle-id", shot.value("bundle-id"))
     assertNull("screenshot has no --ios-entry", shot.value("ios-entry"))
 
-    // `ui`, `journey` and `status` act on the server's simulator app; `logs` and `run` are Android commands.
-    for (tool in listOf("hotswan_status", "hotswan_ui_tree", "hotswan_ui_tap", "hotswan_ui_wait", "hotswan_journey")) {
+    // `ui`, `journey`, `status` and `run` act on the server's simulator app; `logs` is an Android command.
+    for (tool in listOf("hotswan_status", "hotswan_ui_tree", "hotswan_ui_tap", "hotswan_ui_wait", "hotswan_journey", "hotswan_run")) {
       val p = parsed(iosServer.commandLine(tool, args()))
       assertEquals(tool, listOf("ios", "SIM", "com.example"), listOf(p.value("target"), p.value("udid"), p.value("bundle-id")))
       assertNull("$tool got --ios-entry", p.value("ios-entry"))
     }
-    for (tool in listOf("hotswan_logs", "hotswan_run", "hotswan_doctor")) {
+    for (tool in listOf("hotswan_logs", "hotswan_doctor")) {
       val p = parsed(iosServer.commandLine(tool, args()))
       assertNull("$tool got --target", p.value("target"))
       assertNull("$tool got --udid", p.value("udid"))

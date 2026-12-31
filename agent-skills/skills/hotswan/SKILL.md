@@ -22,7 +22,8 @@ convention plugin that checks `-Psome.flag=true`), pass it to every command with
 ## The loop
 
 1. Make sure the app is running: `hotswan status` (exit 0; add `--target desktop` or `--target ios` for those apps)
-   or start it with `hotswan run` (Android; run a desktop or iOS app the way you usually do).
+   or start it with `hotswan run` (Android; `hotswan run --target ios` relaunches an iOS simulator app Xcode
+   installed; run a desktop app the way you usually do).
 2. Edit the code.
 3. `hotswan reload --json` (optionally name the edited files: `hotswan reload path/to/File.kt --json`).
 4. Read the result:
@@ -38,12 +39,13 @@ convention plugin that checks `-Psome.flag=true`), pass it to every command with
    - `outcome: NO_CHANGES`: no file changed since the last reload. If you did edit, name the file:
      `hotswan reload path/to/File.kt`.
    - `outcome: NO_CODE_CHANGE`: the compiled code did not change (a comment edit, or the app already has
-     it). If the screen still looks old, the app is out of date: `hotswan run`.
+     it). If the screen still looks old, the app is out of date: `hotswan run` (on iOS, rebuild from Xcode).
    - `outcome: COMPILE_ERROR`: fix `errors[]` (file, line, message) and reload again.
    - `outcome: RESTART_REQUIRED` (exit 4) or `APP_CRASHED`, or `warnings` about resource/manifest edits:
      `hotswan reload --restart` rebuilds, relaunches and walks back to the same screen (outcome
      `RESTARTED`). Trust its `screen` result only when `restart.returned` is true. Android only: on the iOS
-     simulator relaunch the app as its `remedy` says (Xcode, or `xcrun simctl launch`).
+     simulator rebuild and run the app from Xcode for `RESTART_REQUIRED`, and after `APP_CRASHED`
+     `hotswan run --target ios` relaunches it.
    - `outcome: NOT_RELOADABLE` (exit 4) with a warning that a module "does not apply HotSwan": run the command
      in `remedy` (`hotswan setup --apply --module <path>`), then `hotswan run`. For resource or build edits,
      use `hotswan reload --restart`.
@@ -69,7 +71,8 @@ convention plugin that checks `-Psome.flag=true`), pass it to every command with
 ## Diagnosing
 
 - `hotswan doctor`: checks Java, adb, the device, the Gradle plugin, the running app and versions.
-- `hotswan logs` (HotSwan and warning lines from the app), `hotswan logs --crash`.
+- `hotswan logs` (HotSwan and warning lines from the app's logcat, so Android only), `hotswan logs --crash`. On
+  iOS a failed reload's `remedy` names the simulator's log.
 - `hotswan report`: the last failed reload or build as Markdown for a bug report (compile errors are
   your code's and write no report).
 
@@ -82,10 +85,14 @@ or its next step, nothing moved, a wait timed out).
 After you change build files (including `hotswan setup`), run `hotswan run` before the next reload.
 
 Resource value edits (`res/values/*.xml`), manifest and build file edits are not hot reloaded live; use
-`hotswan reload --restart` (it walks back to the screen) or `hotswan run`; both are Android only.
+`hotswan reload --restart` (it walks back to the screen) or `hotswan run` on Android, and rebuild from Xcode on iOS.
 
 On the iOS simulator (`--target ios`, with `--udid` when several are booted) `reload` compares the screen as on
-Android, and `status`, `screenshot`, `ui tree`, `find`, `wait`, `tap` and `journey` work too. `ui` there goes
+Android, and `status`, `screenshot`, `ui tree`, `find`, `wait`, `tap` and `journey` work too. A warning that the
+app was started without `HOTSWAN_NATIVE_BLOCKS=1` means every edit takes the slower full simulator reload:
+`hotswan run --target ios` relaunches it with the reload delta on (it builds nothing). A warning that the app runs
+a framework an earlier full reload delivered means the same until the app restarts; a relaunch loses the app's
+state, so relaunch when the slow reloads matter, not after every one. `ui` there goes
 through the app's own actions only, and the iOS runtime publishes taps only: there is no tap at a point
 (`@x,y`), no `scroll`, `type`, `long-tap`, `back` or `press`, and `scroll-to` finds only a node already on
 screen (each answers with the reason). Tap the app's own back button by its text, and reach a node off screen

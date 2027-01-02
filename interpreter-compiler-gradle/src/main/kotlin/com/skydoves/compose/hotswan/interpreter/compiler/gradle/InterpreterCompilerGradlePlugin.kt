@@ -1141,6 +1141,24 @@ internal class InterpreterCompilerGradlePlugin : KotlinCompilerPluginSupportPlug
     }
     binary.linkTaskProvider.configure { it.dependsOn(stubTask) }
 
+    // 2b. The scoped ObjC class lookup (see [HotSwanIosScopedClassLookupTask]), linked into this framework only.
+    //     One resolved directory for the task and the link: a missing `-filelist` fails ld, unlike a missing `-F`.
+    val scopedDir = project.layout.buildDirectory.dir("hotswan-ios-scoped-class-lookup/$targetName").get().asFile
+    val scopedTaskName = "hotswanScopedClassLookup$targetCap"
+    val scopedTask = if (scopedTaskName in project.tasks.names) {
+      project.tasks.named(scopedTaskName, HotSwanIosScopedClassLookupTask::class.java)
+    } else {
+      project.tasks.register(scopedTaskName, HotSwanIosScopedClassLookupTask::class.java) { task ->
+        task.targetName.set(targetName)
+        task.source.set(HotSwanIosScopedClassLookupTask.bundledSource())
+        task.outputDir.set(scopedDir)
+      }
+    }
+    binary.linkerOpts(HotSwanIosScopedClassLookupTask.linkerOpts(scopedDir))
+    // An input, not only a dependency: the link fingerprints `linkerOpts` as strings, so without this a rebuilt
+    // object (a plugin update, a fixed toolchain) would not re-link once the framework name stops changing per reload.
+    binary.linkTaskProvider.configure { it.inputs.files(scopedTask).withPropertyName("hotswanScopedClassLookup") }
+
     // 3. Delivery task `hotswanReload<Target>`: depends on the link task (which runs stub generation first),
     //    then copies `<baseName>.framework` into the simulator app container.
     val reloadTaskName = iosReloadTaskName(targetName)

@@ -25,6 +25,12 @@
 
 ### Fixed
 
+- **A full simulator reload no longer crashes on Compose Multiplatform 1.12 and newer.** The reload framework carries
+  its own copy of Compose's Objective-C classes, but Kotlin/Native looks up the superclass of `ComposeContainerView`
+  by name, and that lookup found the app's copy. Compose then refused the view with "CMPViewController's view must
+  be a kind of CMPContainerView" and the app quit. A class lookup made from the reload framework now finds the
+  framework's own copy. If the Xcode toolchain cannot build that lookup, the build says so and the reload framework
+  links as before.
 - **A class with an `isX` and an `x` property no longer fails the build.** Two properties whose accessor names
   collide, such as `isOpen` and `open` (both `setOpen`), `Accent` and `accent` (both `getAccent`), or two
   `by mutableStateOf` properties named that way, failed with `Platform declaration clash` on an accessor such as
